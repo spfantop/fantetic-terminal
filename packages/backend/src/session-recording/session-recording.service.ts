@@ -15,7 +15,7 @@ import {
   deleteSessionRecording,
   insertSessionRecording,
   listSessionRecordings,
-  listSessionRecordingsForCapacity,
+  listRecordingPruneBatch,
   readSessionRecording,
   SessionRecordingRow,
 } from './session-recording.repository';
@@ -23,7 +23,6 @@ import {
   isRecordingPathInsideRoot,
   readAvailableBytes,
   resolveRecordingCapacityConfig,
-  selectRecordingsForPrune,
 } from './recording-capacity';
 import { backendMetrics } from '../observability/metrics';
 import { settingsRepository } from '../settings/settings.repository';
@@ -45,31 +44,49 @@ export interface SessionRecordingIdentity {
 
 export type ActiveSessionRecorder = ReturnType<typeof createSessionRecorder>;
 const recordingRoot = path.join(getAppDataPath(), 'session-recordings');
-let capacityEnforcementPromise: Promise<boolean> | undefined;
+let cleanupTask: Promise<void> | undefined;
+let cleanupRequested = false;
+let closing = false;
 
-const enforceRecordingCapacityInternal = async (): Promise<boolean> => {
-  fs.mkdirSync(recordingRoot, { recursive: true });
+function scheduleRecordingCleanup(): void {
   const config = resolveRecordingCapacityConfig();
-  const pruneList = selectRecordingsForPrune(
-    (await listSessionRecordingsForCapacity()).map(recording => ({
-      id: recording.id,
-      status: recording.status,
-      endedAt: recording.ended_at,
-      byteCount: recording.byte_count,
-      relativePath: recording.relative_path,
-    })),
-    config,
-  );
-  for (const recording of pruneList) {
-    if (!isRecordingPathInsideRoot(recordingRoot, recording.relativePath)) {
-      logger.warn('录像路径超出存储目录，已跳过自动清理', { recordingId: recording.id });
-      continue;
+  if (closing || (!config.retentionDays && !config.maxTotalBytes)) return;
+  cleanupRequested = true;
+  if (cleanupTask) return;
+  cleanupTask = (async () => {
+    while (cleanupRequested && !closing) {
+      cleanupRequested = false;
+      const threshold = config.retentionDays ? Date.now() - config.retentionDays * 86_400_000 : null;
+      let skipped = 0;
+      while (!closing) {
+        await new Promise<void>(resolve => setImmediate(resolve));
+        const batch = await listRecordingPruneBatch(threshold, config.maxTotalBytes, skipped);
+        for (const row of batch) {
+          if (!isRecordingPathInsideRoot(recordingRoot, row.relative_path)) {
+            logger.warn('录像路径超出存储目录，已跳过自动清理', { recordingId: row.id });
+            skipped++;
+            continue;
+          }
+          await fs.promises.rm(path.resolve(recordingRoot, row.relative_path), { force: true });
+          await deleteSessionRecording(row.id);
+          backendMetrics.recordRecordingCapacityOutcome('pruned');
+        }
+        if (batch.length < 32) break;
+      }
     }
-    await fs.promises.rm(path.resolve(recordingRoot, recording.relativePath), { force: true });
-    await deleteSessionRecording(recording.id);
-    backendMetrics.recordRecordingCapacityOutcome('pruned');
-  }
-  const availableBytes = readAvailableBytes(recordingRoot);
+  })().catch(error => logger.error('回收历史会话录像失败', { error }))
+    .finally(() => { cleanupTask = undefined; });
+}
+
+export async function stopRecordingCleanup(): Promise<void> {
+  closing = true;
+  await cleanupTask;
+}
+
+const hasRecordingSpace = async (): Promise<boolean> => {
+  await fs.promises.mkdir(recordingRoot, { recursive: true });
+  const config = resolveRecordingCapacityConfig();
+  const availableBytes = await readAvailableBytes(recordingRoot);
   backendMetrics.setDataFreeBytes(availableBytes);
   if (availableBytes < config.minimumFreeBytes) {
     backendMetrics.recordRecordingCapacityOutcome('skipped_low_disk');
@@ -82,20 +99,16 @@ const enforceRecordingCapacityInternal = async (): Promise<boolean> => {
   return true;
 };
 
-const enforceRecordingCapacity = (): Promise<boolean> => {
-  if (capacityEnforcementPromise) return capacityEnforcementPromise;
-  capacityEnforcementPromise = enforceRecordingCapacityInternal()
-    .finally(() => { capacityEnforcementPromise = undefined; });
-  return capacityEnforcementPromise;
-};
-
 export const startSessionRecording = async (
   identity: SessionRecordingIdentity,
 ): Promise<ActiveSessionRecorder | undefined> => {
   if (identity.clientKind === 'mobile') return undefined;
   if (await settingsRepository.getSetting(SESSION_RECORDING_ENABLED_KEY) === 'false') return undefined;
   try {
-    if (!await enforceRecordingCapacity()) return undefined;
+    if (!await hasRecordingSpace()) {
+      scheduleRecordingCleanup();
+      return undefined;
+    }
   } catch (error) {
     logger.error('检查会话录像容量失败，已跳过新增录像', { error });
     return undefined;
@@ -142,6 +155,7 @@ export const startSessionRecording = async (
     endedAt = finishAt;
     await originalFinish(finishAt);
   };
+  scheduleRecordingCleanup();
   return recorder;
 };
 
@@ -149,7 +163,7 @@ export const finishSessionRecording = async (recorder?: ActiveSessionRecorder): 
   if (!recorder) return;
   try {
     await recorder.finish(Date.now());
-    await enforceRecordingCapacity();
+    scheduleRecordingCleanup();
   } catch (error) {
     logger.error('结束录像失败', { error });
   }

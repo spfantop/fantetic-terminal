@@ -48,6 +48,7 @@ import tagsRouter from './tags/tags.routes';
 import settingsRoutes from './settings/settings.routes';
 import notificationRoutes from './notifications/notification.routes';
 import auditRoutes from './audit/audit.routes';
+import { stopRecordingCleanup } from './session-recording/session-recording.service';
 import sessionRecordingRoutes from './session-recording/session-recording.routes';
 import { markInterruptedSessionRecordings } from './session-recording/session-recording.repository';
 import commandHistoryRoutes from './command-history/command-history.routes';
@@ -307,7 +308,10 @@ drainRegistry.register('stop', 'backup-scheduler', async () => {
 });
 drainRegistry.register('connections', 'websocket-server', closeWebSocketServer);
 drainRegistry.register('connections', 'http-server', closeHttpServer);
-drainRegistry.register('storage', 'database', closeDbInstance);
+drainRegistry.register('storage', 'database', async () => {
+    await stopRecordingCleanup();
+    await closeDbInstance();
+});
 drainRegistry.register('release', 'single-node-lease', () => {
     singleNodeLease?.release();
     singleNodeLease = null;

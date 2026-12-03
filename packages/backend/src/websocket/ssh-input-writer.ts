@@ -5,34 +5,13 @@ export type SshInputChunk = string | Buffer;
 const MAX_PENDING_SSH_INPUT_BYTES = 8 * 1024 * 1024;
 const SSH_INPUT_OVERFLOW_WARN_INTERVAL_MS = 5000;
 
-const getInputChunkBytes = (data: SshInputChunk): number => (
-    typeof data === 'string' ? Buffer.byteLength(data) : data.byteLength
-);
+const INPUT_WRITE_BYTES = 64 * 1024;
 
-function warnInputOverflow(state: ClientState): void {
+function notifyRejectedInput(state: ClientState): void {
     const now = Date.now();
-    if (state.lastSshInputOverflowWarnAt && now - state.lastSshInputOverflowWarnAt < SSH_INPUT_OVERFLOW_WARN_INTERVAL_MS) {
-        return;
-    }
-
+    if (now - (state.lastSshInputOverflowWarnAt ?? 0) < SSH_INPUT_OVERFLOW_WARN_INTERVAL_MS) return;
     state.lastSshInputOverflowWarnAt = now;
-    console.warn(`SSH: 会话 ${state.ws.sessionId || 'unknown'} 输入缓冲超过限制，已丢弃新的输入片段。`);
-}
-
-function enqueueSshInput(state: ClientState, data: SshInputChunk): void {
-    const pendingByteCount = state.pendingSshInputByteCount ?? 0;
-    const dataBytes = getInputChunkBytes(data);
-    if (pendingByteCount + dataBytes > MAX_PENDING_SSH_INPUT_BYTES) {
-        warnInputOverflow(state);
-        return;
-    }
-
-    if (!state.pendingSshInputBuffer) {
-        state.pendingSshInputBuffer = [];
-    }
-
-    state.pendingSshInputBuffer.push(data);
-    state.pendingSshInputByteCount = pendingByteCount + dataBytes;
+    if (state.ws.readyState === 1) state.ws.send(JSON.stringify({ type: 'ssh:input-rejected' }));
 }
 
 function attachDrainHandler(state: ClientState): void {
@@ -50,57 +29,40 @@ function attachDrainHandler(state: ClientState): void {
     state.sshShellStream.once('drain', handler);
 }
 
-const mergeInputChunks = (chunkList: SshInputChunk[]): SshInputChunk => {
-    if (chunkList.length === 1) return chunkList[0];
-    if (chunkList.every(chunk => typeof chunk === 'string')) return chunkList.join('');
-
-    return Buffer.concat(chunkList.map(chunk => (
-        typeof chunk === 'string' ? Buffer.from(chunk) : chunk
-    )));
-};
-
 export function flushSshInput(state: ClientState): void {
-    if (!state.sshShellStream || !state.isShellReady || state.isSshInputBackpressured) {
-        return;
-    }
+    const stream = state.sshShellStream;
+    const queue = state.pendingSshInputBuffer;
+    if (!stream || !state.isShellReady || state.isSshInputBackpressured || !queue) return;
 
-    const chunkList = state.pendingSshInputBuffer;
-    if (!chunkList?.length) {
-        state.pendingSshInputByteCount = 0;
-        return;
+    let consumed = 0;
+    while (consumed < queue.length) {
+        const next = queue[consumed];
+        const batch = next.subarray(0, INPUT_WRITE_BYTES);
+        const writable = stream.write(batch);
+        if (process.env.SESSION_RECORD_INPUT !== 'false') state.sessionRecorder?.recordInput(batch);
+        state.pendingSshInputByteCount = (state.pendingSshInputByteCount ?? 0) - batch.length;
+        if (batch.length === next.length) consumed++;
+        else queue[consumed] = next.subarray(batch.length);
+        if (!writable) {
+            state.isSshInputBackpressured = true;
+            attachDrainHandler(state);
+            break;
+        }
     }
-
-    const data = mergeInputChunks(chunkList);
-    state.pendingSshInputBuffer = [];
-    state.pendingSshInputByteCount = 0;
-
-    const canContinue = state.sshShellStream.write(data);
-    if (!canContinue) {
-        state.isSshInputBackpressured = true;
-        attachDrainHandler(state);
-    }
+    if (consumed) queue.splice(0, consumed);
 }
 
 export function writeSshInput(state: ClientState, data: SshInputChunk): void {
-    if (!state.sshShellStream || !state.isShellReady || getInputChunkBytes(data) === 0) {
+    if (!state.sshShellStream || !state.isShellReady || !data.length) return;
+    const size = typeof data === 'string' ? Buffer.byteLength(data) : data.length;
+    const pending = state.pendingSshInputByteCount ?? 0;
+    if (size + pending > MAX_PENDING_SSH_INPUT_BYTES) {
+        notifyRejectedInput(state);
         return;
     }
-
-    if (process.env.SESSION_RECORD_INPUT !== 'false') {
-        state.sessionRecorder?.recordInput(typeof data === 'string' ? Buffer.from(data) : data);
-    }
-
-    if (state.isSshInputBackpressured || state.pendingSshInputBuffer?.length) {
-        enqueueSshInput(state, data);
-        attachDrainHandler(state);
-        return;
-    }
-
-    const canContinue = state.sshShellStream.write(data);
-    if (!canContinue) {
-        state.isSshInputBackpressured = true;
-        attachDrainHandler(state);
-    }
+    (state.pendingSshInputBuffer ??= []).push(typeof data === 'string' ? Buffer.from(data) : data);
+    state.pendingSshInputByteCount = pending + size;
+    flushSshInput(state);
 }
 
 export function clearSshInputQueue(state: ClientState): void {
@@ -108,6 +70,7 @@ export function clearSshInputQueue(state: ClientState): void {
         state.sshShellStream.off('drain', state.sshInputDrainHandler);
     }
 
+    if (state.pendingSshInputByteCount) notifyRejectedInput(state);
     state.pendingSshInputBuffer = undefined;
     state.pendingSshInputByteCount = 0;
     state.isSshInputBackpressured = false;

@@ -76,9 +76,11 @@ interface XtermTerminalInternals {
     _renderService?: XtermRenderService;
     _bufferService?: {
       buffer?: {
+        ybase?: number;
         lines?: {
           get(index: number): XtermBufferLine | undefined;
           length?: number;
+          onTrim?: (callback: (count: number) => void) => { dispose(): void };
         };
       };
     };
@@ -138,6 +140,7 @@ interface CachedLineDecoration extends TerminalRenderLineDecoration {
   enabled: boolean;
   hasStyles: boolean;
   contentRevision: number;
+  historyRow?: number;
 }
 
 /**
@@ -214,11 +217,11 @@ export function createTerminalRenderHighlighter(getOptions: () => TerminalRender
     return { ...sourceOptions, rules: renderRules };
   };
 
-  const readCachedLineDecoration = (line: XtermBufferLine): CachedLineDecoration | undefined => {
+  const readCachedLineDecoration = (line: XtermBufferLine, historyRow?: number): CachedLineDecoration | undefined => {
     const options = readRenderOptions();
     if (!options.enabled) return undefined;
     const cached = cache.get(line);
-    if (!cached || cached.contentRevision !== contentRevision
+    if (!cached || (cached.contentRevision !== contentRevision && (historyRow === undefined || cached.historyRow !== historyRow))
       || cached.rules !== renderRules || cached.enabled !== options.enabled) return undefined;
     cache.delete(line);
     cache.set(line, cached);
@@ -339,15 +342,25 @@ export function createTerminalRenderHighlighter(getOptions: () => TerminalRender
     }
 
     const originalCreateRow = rowFactory.createRow;
-    const bufferLines = (terminal as Terminal & XtermTerminalInternals)._core?._bufferService?.buffer?.lines;
+    const bufferService = (terminal as Terminal & XtermTerminalInternals)._core?._bufferService;
+    const originalLines = bufferService?.buffer?.lines;
+    let trimmedRows = 0;
+    const trimSubscription = originalLines?.onTrim?.(count => { trimmedRows += count; });
     const createHighlightedRow = function (this: XtermRowFactory, ...args: unknown[]) {
       const line = args[0] as XtermBufferLine | undefined;
       if (!line) {
         return originalCreateRow.apply(this, args);
       }
 
-      const cachedDecoration = readCachedLineDecoration(line);
       const row = typeof args[1] === 'number' ? args[1] : undefined;
+      const buffer = bufferService?.buffer;
+      const bufferLines = buffer?.lines;
+      // A fully scrolled-off standalone row cannot be edited by VT cursor commands.
+      // Include the trim offset because xterm recycles BufferLine objects at capacity.
+      const historyRow = trimSubscription && bufferLines === originalLines && row !== undefined
+        && row + 1 < (buffer?.ybase ?? 0) && !line.isWrapped && !bufferLines?.get(row + 1)?.isWrapped
+        ? row + trimmedRows : undefined;
+      const cachedDecoration = readCachedLineDecoration(line, historyRow);
       const logicalContext = cachedDecoration || row === undefined || !bufferLines
         ? undefined
         : getLogicalLineContext(
@@ -363,6 +376,8 @@ export function createTerminalRenderHighlighter(getOptions: () => TerminalRender
         logicalContext,
         lineTextProjections.get(line),
       );
+      const entry = cache.get(line);
+      if (entry) entry.historyRow = historyRow;
       const decoration = resolvedDecoration && ('hasStyles' in resolvedDecoration
         ? resolvedDecoration.hasStyles
         : resolvedDecoration.styles.some(Boolean))
@@ -408,6 +423,7 @@ export function createTerminalRenderHighlighter(getOptions: () => TerminalRender
     attachedCreateRow = createHighlightedRow;
     const contentEvents = terminal as Partial<Pick<Terminal, 'onWriteParsed' | 'onResize'>>;
     contentCacheDisposables = [
+      trimSubscription,
       contentEvents.onWriteParsed?.(() => {
         contentRevision += 1;
         clearLogicalLineCaches();

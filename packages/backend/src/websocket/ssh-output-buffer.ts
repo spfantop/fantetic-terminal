@@ -9,15 +9,24 @@ const SSH_OUTPUT_BACKPRESSURE_RETRY_MS = 16;
 const SSH_OUTPUT_BATCH_WINDOW_MS = 16;
 const INTERACTIVE_SSH_OUTPUT_FLUSH_BYTES = 1024;
 
+const pendingDrains = new WeakMap<ClientState, { done: Promise<void>; resolve: () => void }>();
+
+function completeDrain(state: ClientState): void {
+    pendingDrains.get(state)?.resolve();
+    pendingDrains.delete(state);
+}
+
 function pauseSshOutput(state: ClientState): void {
     if (state.isSshOutputPaused || !state.sshShellStream) return;
     state.sshShellStream.pause();
+    state.sshShellStream.stderr?.pause();
     state.isSshOutputPaused = true;
 }
 
 function resumeSshOutput(state: ClientState): void {
     if (!state.isSshOutputPaused || !state.sshShellStream) return;
     state.sshShellStream.resume();
+    state.sshShellStream.stderr?.resume();
     state.isSshOutputPaused = false;
 }
 
@@ -47,61 +56,69 @@ function sendSshOutputFrame(state: ClientState, output: Buffer, options: { compr
     state.ws.send(encodeSshOutputFrame(output, false), options);
 }
 
-function sendSshOutputChunks(state: ClientState, chunkList: Buffer[], outputBytes: number): void {
-    if (chunkList.length === 1) {
-        const chunk = chunkList[0];
-        if (chunk.byteLength <= MAX_SSH_OUTPUT_FRAME_BYTES) {
-            sendSshOutputFrame(state, chunk, { compress: false });
-            return;
-        }
-    }
-
-    const output = chunkList.length === 1 ? chunkList[0] : Buffer.concat(chunkList, outputBytes);
-    for (let offset = 0; offset < output.byteLength; offset += MAX_SSH_OUTPUT_FRAME_BYTES) {
-        sendSshOutputFrame(state, output.subarray(offset, offset + MAX_SSH_OUTPUT_FRAME_BYTES), { compress: false });
-    }
-}
-
-export function flushSshOutput(state: ClientState, options: { force?: boolean } = {}): void {
+export function flushSshOutput(state: ClientState): void {
     state.isSshOutputMicrotaskScheduled = false;
     clearScheduledSshOutputFlush(state);
-
     if (state.ws.readyState !== WebSocket.OPEN) {
-        state.pendingSshOutputBuffer = undefined;
-        state.pendingSshOutputBytes = 0;
-        resumeSshOutput(state);
+        clearSshOutputQueue(state);
         return;
     }
 
-    if (!options.force && state.ws.bufferedAmount > SSH_OUTPUT_BUFFERED_AMOUNT_LIMIT) {
+    const chunks = state.pendingSshOutputBuffer ?? [];
+    let remaining = state.pendingSshOutputBytes ?? 0;
+    let index = 0;
+    while (remaining > 0) {
+        const size = Math.min(remaining, MAX_SSH_OUTPUT_FRAME_BYTES);
+        // Allow for framing plus base64 expansion for older clients.
+        const wireBudget = 64 + (state.supportsSshBinaryOutput ? size : 4 * Math.ceil(size / 3));
+        if (state.ws.bufferedAmount + wireBudget > SSH_OUTPUT_BUFFERED_AMOUNT_LIMIT) break;
+
+        let chunk: Buffer;
+        if (chunks[index].length >= size) {
+            chunk = chunks[index].subarray(0, size);
+            if (size === chunks[index].length) index++;
+            else chunks[index] = chunks[index].subarray(size);
+        } else {
+            chunk = Buffer.allocUnsafe(size);
+            let written = 0;
+            while (written < size) {
+                const source = chunks[index];
+                const count = source.copy(chunk, written, 0, size - written);
+                written += count;
+                if (count === source.length) index++;
+                else chunks[index] = source.subarray(count);
+            }
+        }
+        sendSshOutputFrame(state, chunk, { compress: false });
+        remaining -= size;
+    }
+
+    state.pendingSshOutputBytes = remaining;
+    if (remaining) {
+        if (index) chunks.splice(0, index);
         pauseSshOutput(state);
         scheduleDelayedFlush(state);
         return;
     }
-
-    const chunkList = state.pendingSshOutputBuffer;
-    const outputBytes = state.pendingSshOutputBytes ?? 0;
     state.pendingSshOutputBuffer = undefined;
-    state.pendingSshOutputBytes = 0;
-
-    if (!chunkList?.length) {
-        resumeSshOutput(state);
-        return;
-    }
-
-    sendSshOutputChunks(state, chunkList, outputBytes);
-
-    if (!options.force && state.ws.bufferedAmount > SSH_OUTPUT_BUFFERED_AMOUNT_LIMIT) {
-        pauseSshOutput(state);
-        scheduleDelayedFlush(state);
-        return;
-    }
-
     resumeSshOutput(state);
+    completeDrain(state);
+}
+
+// Queue the disconnect notification after the last output frame, including on slow sockets.
+export function drainSshOutput(state: ClientState): Promise<void> {
+    const active = pendingDrains.get(state);
+    if (active) return active.done;
+    flushSshOutput(state);
+    if (!state.pendingSshOutputBytes) return Promise.resolve();
+    let finish!: () => void;
+    const done = new Promise<void>(resolve => { finish = resolve; });
+    pendingDrains.set(state, { done, resolve: finish });
+    return done;
 }
 
 export function scheduleSshOutput(state: ClientState, data: Buffer): void {
-    if (state.ws.readyState !== WebSocket.OPEN) return;
+    if (state.ws.readyState !== WebSocket.OPEN || data.length === 0) return;
 
     if (!state.pendingSshOutputBuffer) {
         state.pendingSshOutputBuffer = [];
@@ -131,4 +148,5 @@ export function clearSshOutputQueue(state: ClientState): void {
     state.pendingSshOutputBuffer = undefined;
     state.pendingSshOutputBytes = 0;
     resumeSshOutput(state);
+    completeDrain(state);
 }

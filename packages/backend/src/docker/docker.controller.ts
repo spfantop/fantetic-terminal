@@ -1,3 +1,4 @@
+import { isDockerContainerTarget } from './container-target';
 import { Request, Response, NextFunction } from 'express';
 import { DockerService, DockerCommand } from './docker.service';
 
@@ -28,7 +29,7 @@ export class DockerController {
     const { containerId, command } = req.body;
 
     // 基本的输入验证
-    if (!containerId || typeof containerId !== 'string') {
+    if (!isDockerContainerTarget(containerId)) {
       res.status(400).json({ message: 'Missing or invalid containerId in request body.' });
       return;
     }

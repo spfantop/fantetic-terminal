@@ -36,8 +36,10 @@ export const shouldDecorateTerminalSearch = ({
   && cols <= TERMINAL_SEARCH_DECORATION_COLUMN_LIMIT;
 
 export type TerminalSearchLine = {
+  length?: number;
+  isWrapped?: boolean;
   translateToString(trimRight?: boolean): string;
-  getCell?: (index: number) => { getChars?: () => string; getWidth?: () => number } | undefined;
+  getCell?: (index: number) => { getCode?: () => number; getChars?: () => string; getWidth?: () => number } | undefined;
 };
 
 export type TerminalBufferSearchResult = {
@@ -54,66 +56,74 @@ type TerminalBufferSearchOptions = {
   signal?: { readonly aborted: boolean };
   chunkLines?: number;
   positionLimit?: number;
+  positionOffset?: number;
+  cols?: number;
   yieldToHost?: () => Promise<void>;
   onProgress?: (count: number) => void;
 };
 
 const defaultYieldToHost = () => new Promise<void>(resolve => setTimeout(resolve, 0));
 
-const stringOffsetToCellColumn = (line: TerminalSearchLine, offset: number): number => {
-  if (!line.getCell || offset <= 0) return Math.max(0, offset);
-  let stringOffset = 0;
-  let column = 0;
-  while (stringOffset < offset) {
-    const cell = line.getCell(column);
-    if (!cell) return column;
-    const chars = cell.getChars?.() ?? '';
-    const width = cell.getWidth?.() ?? (chars ? 1 : 1);
-    stringOffset += chars.length || 1;
-    column += width || 1;
-  }
-  return column;
-};
-
-/**
- * Searches xterm buffer in bounded time slices. This keeps large-log search
- * responsive while still returning an exact match count.
- */
 export async function searchTerminalBuffer({
-  getLine,
-  lineCount,
-  term,
-  caseSensitive,
-  signal,
-  chunkLines = TERMINAL_SEARCH_CHUNK_LINES,
-  positionLimit = TERMINAL_SEARCH_POSITION_LIMIT,
-  yieldToHost = defaultYieldToHost,
-  onProgress,
+  getLine, lineCount, term, caseSensitive, signal, cols = 0,
+  chunkLines = TERMINAL_SEARCH_CHUNK_LINES, positionLimit = TERMINAL_SEARCH_POSITION_LIMIT,
+  positionOffset = 0, yieldToHost = defaultYieldToHost, onProgress,
 }: TerminalBufferSearchOptions): Promise<TerminalBufferSearchResult> {
-  const normalizedTerm = caseSensitive ? term : term.toLocaleLowerCase();
-  if (!normalizedTerm) return { count: 0, positions: [], truncated: false };
-
-  const positions: Array<{ row: number; col: number; length: number }> = [];
+  const positions: TerminalBufferSearchResult['positions'] = [];
+  if (!term) return { count: 0, positions, truncated: false };
+  const matcher = new RegExp(term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), caseSensitive ? 'gu' : 'giu');
   let count = 0;
-  for (let row = 0; row < lineCount; row += 1) {
-    if (signal?.aborted) return { count, positions, truncated: count > positions.length };
+  let tail = '';
+  let tailStarts: number[] = [];
+  let tailEnds: number[] = [];
+  for (let row = 0; row < lineCount; row++) {
+    if (signal?.aborted) break;
     const line = getLine(row);
-    const text = line?.translateToString(true) ?? '';
-    const haystack = caseSensitive ? text : text.toLocaleLowerCase();
-    let offset = 0;
-    while (offset <= haystack.length - normalizedTerm.length) {
-      const matchOffset = haystack.indexOf(normalizedTerm, offset);
-      if (matchOffset < 0) break;
-      count += 1;
-      if (positions.length < positionLimit) {
-        positions.push({
-          row,
-          col: stringOffsetToCellColumn(line!, matchOffset),
-          length: normalizedTerm.length,
-        });
-      }
-      offset = matchOffset + Math.max(normalizedTerm.length, 1);
+    if (!line?.isWrapped) {
+      tail = '';
+      tailStarts = [];
+      tailEnds = [];
     }
+    const next = getLine(row + 1);
+    let text = line?.translateToString(!next?.isWrapped) ?? '';
+    if (next?.isWrapped && line?.length && next.getCell?.(0)?.getWidth?.() === 2
+      && line.getCell?.(line.length - 1)?.getCode?.() === 0) text = text.slice(0, -1);
+    const combined = tail + text;
+    matcher.lastIndex = 0;
+    const needsCoordinates = positions.length < positionLimit && (
+      !!next?.isWrapped || matcher.test(combined)
+    );
+    const starts = tailStarts;
+    const ends = tailEnds;
+    const stride = cols || Math.max(1, text.length * 2);
+    let column = 0;
+    for (let offset = 0; needsCoordinates && offset < text.length;) {
+      const cell = line?.getCell?.(column);
+      const width = cell?.getWidth?.() || 1;
+      const units = cell?.getChars?.().length || 1;
+      for (let unit = 0; unit < units && offset < text.length; unit++, offset++) {
+        starts.push(row * stride + column);
+        ends.push(row * stride + column + width);
+      }
+      column += width;
+    }
+    matcher.lastIndex = 0;
+    let consumed = 0;
+    let match: RegExpExecArray | null;
+    while ((match = matcher.exec(combined))) {
+      if (count >= positionOffset && positions.length < positionLimit) {
+        const start = starts[match.index];
+        positions.push({ row: Math.floor(start / stride), col: start % stride,
+          length: ends[matcher.lastIndex - 1] - start });
+      }
+      count++;
+      consumed = matcher.lastIndex;
+    }
+    // Only the unmatched suffix can continue on the next soft-wrapped row.
+    const keepFrom = Math.max(consumed, combined.length - term.length + 1);
+    tail = combined.slice(keepFrom);
+    tailStarts = starts.slice(keepFrom);
+    tailEnds = ends.slice(keepFrom);
     if (row % chunkLines === chunkLines - 1) {
       onProgress?.(count);
       await yieldToHost();

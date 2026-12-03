@@ -8,7 +8,7 @@ import { buildOpenSshArguments, openSshExecutable } from '../../services/openssh
 import type { DecryptedConnectionDetails } from '../../services/ssh.service';
 import type { AuthenticatedWebSocket, ClientState } from '../types';
 import { clientStates } from '../state';
-import { scheduleSshOutput, flushSshOutput } from '../ssh-output-buffer';
+import { scheduleSshOutput, drainSshOutput } from '../ssh-output-buffer';
 import { requestClientConnectionCleanup } from '../utils';
 import { createLogger } from '../../logging/logger';
 import { settingsRepository } from '../../settings/settings.repository';
@@ -83,7 +83,7 @@ export async function startOpenSshTerminal(ws: AuthenticatedWebSocket, target: D
         if (ws.bufferedAmount + (state.pendingSshOutputBytes ?? 0) + Buffer.byteLength(data) > 8 * 1024 * 1024) { ws.close(1013, 'Terminal output overflow'); close(); return; }
         scheduleSshOutput(state, Buffer.from(data));
     });
-    terminal.onExit(({ exitCode }) => {
+    terminal.onExit(async ({ exitCode }) => {
         watcher.close();
         logger.info('OpenSSH process exited', { connectionId: target.id, exitCode, receivedOutput });
         void rm(trustDirectory, { recursive: true, force: true }).catch(() => {
@@ -92,7 +92,7 @@ export async function startOpenSshTerminal(ws: AuthenticatedWebSocket, target: D
             logger.warn('OpenSSH host trust directory cleanup failed');
         });
         ws.removeListener('close', close);
-        flushSshOutput(state, { force: true });
+        await drainSshOutput(state);
         if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'ssh:disconnected', payload: 'OpenSSH exited' }));
         close();
     });

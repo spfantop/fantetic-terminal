@@ -58,10 +58,25 @@ export const readSessionRecording = async (id: string): Promise<SessionRecording
   return getDb(db, 'SELECT * FROM session_recordings WHERE id = ?', [id]);
 };
 
-export const listSessionRecordingsForCapacity = async (): Promise<SessionRecordingRow[]> => {
+export const listRecordingPruneBatch = async (threshold: number | null, maxBytes: number, offset: number) => {
   const db = await getDbInstance();
-  return allDb<SessionRecordingRow>(db, `SELECT * FROM session_recordings
-    WHERE status != 'active' ORDER BY COALESCE(ended_at, started_at) ASC`);
+  if (maxBytes === 0) {
+    return allDb<Pick<SessionRecordingRow, 'id' | 'relative_path'>>(db, `SELECT id, relative_path
+      FROM session_recordings WHERE status != 'active' AND ended_at < ?
+      ORDER BY ended_at, started_at, id LIMIT 32 OFFSET ?`, [threshold, offset]);
+  }
+  // Keep the newest unexpired recordings whose cumulative bytes fit the cap.
+  return allDb<Pick<SessionRecordingRow, 'id' | 'relative_path'>>(db, `WITH candidates AS (
+    SELECT id, relative_path, ended_at, started_at, byte_count,
+      CASE WHEN ended_at < ? THEN 1 ELSE 0 END AS expired
+    FROM session_recordings WHERE status != 'active'
+  ), ranked AS (
+    SELECT *, SUM(CASE WHEN expired = 0 THEN MAX(byte_count, 0) ELSE 0 END) OVER (
+      ORDER BY COALESCE(ended_at, 0) DESC, started_at DESC, id DESC ROWS UNBOUNDED PRECEDING
+    ) AS retained_bytes FROM candidates
+  )
+  SELECT id, relative_path FROM ranked WHERE expired = 1 OR (? > 0 AND retained_bytes > ?)
+  ORDER BY COALESCE(ended_at, 0), started_at, id LIMIT 32 OFFSET ?`, [threshold, maxBytes, maxBytes, offset]);
 };
 
 export const deleteSessionRecording = async (id: string): Promise<boolean> => {

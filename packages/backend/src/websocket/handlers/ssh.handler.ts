@@ -6,9 +6,8 @@ import { AuthenticatedWebSocket, ClientState } from '../types';
 import { clientStates, sftpService, statusMonitorService, auditLogService, notificationService } from '../state';
 import * as SshService from '../../services/ssh.service';
 import { requestClientConnectionCleanup } from '../utils';
-import { startDockerStatusPolling } from './docker.handler';
 import WebSocket from 'ws';
-import { flushSshOutput, scheduleSshOutput } from '../ssh-output-buffer';
+import { drainSshOutput, scheduleSshOutput } from '../ssh-output-buffer';
 import { writeSshInput } from '../ssh-input-writer';
 import { appendSuspendLogBatch, createSuspendLogBatcher, flushSuspendLogBatcher } from '../suspend-log-batcher';
 import { AccessControlApplication } from '../../access-control/access-control.application';
@@ -102,9 +101,9 @@ export async function handleSshConnect(
         };
         clientStates.set(newSessionId, newState);
         let clientClosed = false;
-        sshClient.once('close', () => {
+        sshClient.once('close', async () => {
             clientClosed = true;
-            flushSshOutput(newState, { force: true });
+            await drainSshOutput(newState);
             if (newState.suspendLogPath) {
                 flushSuspendLogBatcher(newState.suspendLogPath).catch(err => {
                     logger.error('刷新挂起 SSH 会话记录失败', { sessionId: newSessionId, error: err });
@@ -112,10 +111,10 @@ export async function handleSshConnect(
             }
             requestClientConnectionCleanup(newSessionId);
         });
-        sshClient.on('error', (err: Error) => {
+        sshClient.on('error', async (err: Error) => {
             if (clientClosed) return;
             clientClosed = true;
-            flushSshOutput(newState, { force: true });
+            await drainSshOutput(newState);
             if (newState.suspendLogPath) {
                 flushSuspendLogBatcher(newState.suspendLogPath).catch(flushError => {
                     logger.error('刷新挂起 SSH 会话记录失败', { sessionId: newSessionId, error: flushError });
@@ -212,8 +211,8 @@ export async function handleSshConnect(
                         appendSuspendLogBatch(currentState.suspendLogPath, `[STDERR] ${data.toString('utf-8')}`);
                     }
                 });
-                stream.on('close', () => {
-                    flushSshOutput(newState, { force: true });
+                stream.on('close', async () => {
+                    await drainSshOutput(newState);
                     if (newState.suspendLogPath) {
                         flushSuspendLogBatcher(newState.suspendLogPath).catch(err => {
                             logger.error('刷新挂起 SSH 会话记录失败', { sessionId: newSessionId, error: err });
@@ -254,7 +253,6 @@ export async function handleSshConnect(
                     .catch(sftpInitError => logger.error('SSH 会话的 SFTP 初始化失败', { sessionId: newSessionId, error: sftpInitError }));
 
                 statusMonitorService.startStatusPolling(newSessionId);
-                startDockerStatusPolling(newSessionId); // Start Docker polling
             });
         } catch (shellError: any) {
             logger.error('SSH 会话打开 Shell 时发生异常', { sessionId: newSessionId, error: shellError });
@@ -349,7 +347,6 @@ export function handleSshResumeSuccess(sessionId: string): void {
     if (state && state.sshClient) {
         statusMonitorService.startStatusPolling(sessionId);
         // 如果 Docker 状态也需要恢复，可以在这里添加
-        // startDockerStatusPolling(sessionId);
     } else {
         logger.error('无法为恢复的 SSH 会话启动状态轮询', { sessionId });
     }

@@ -1,3 +1,4 @@
+import { isDockerContainerTarget } from '../../docker/container-target';
 import { AuthenticatedWebSocket, ClientState, DockerContainer, DockerStats } from '../types';
 import { parsePortsString } from '../utils';
 import { clientStates, settingsService } from '../state';
@@ -19,9 +20,91 @@ async function isDockerManagerEnabled(): Promise<boolean> {
     }
 }
 
-export async function fetchRemoteDockerStatus(state: ClientState): Promise<{ available: boolean; containers: DockerContainer[] }> {
+type DockerStatus = { available: boolean; containers: DockerContainer[] };
+const pendingStatus = new WeakMap<ClientState, Promise<DockerStatus>>();
+const lastPollStage = new WeakMap<ClientState, string>();
+const DOCKER_COMMAND_TIMEOUT_MS = 10_000;
+
+const subscriptions = new WeakMap<ClientState, AbortController>();
+
+function runStatusCommand(state: ClientState, command: string, signal?: AbortSignal): Promise<{ stdout: string; stderr: string }> {
+    return new Promise((resolve, reject) => {
+        if (signal?.aborted || !state.sshClient || state.ws.readyState !== WebSocket.OPEN) {
+            reject(new Error('SSH session closed'));
+            return;
+        }
+        let channel: import('ssh2').ClientChannel | undefined;
+        let settled = false;
+        let stdout = '';
+        let stderr = '';
+        const finish = (error?: Error) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            state.ws.off('close', onDisconnect);
+            signal?.removeEventListener('abort', onDisconnect);
+            if (error) {
+                channel?.destroy();
+                reject(error);
+            } else {
+                resolve({ stdout, stderr });
+            }
+        };
+        const onDisconnect = () => finish(new Error('SSH session closed'));
+        const timer = setTimeout(() => finish(Object.assign(new Error('Docker status command timed out'), { code: 'ETIMEDOUT' })), DOCKER_COMMAND_TIMEOUT_MS);
+        state.ws.once('close', onDisconnect);
+        signal?.addEventListener('abort', onDisconnect, { once: true });
+        try {
+            state.sshClient.exec(command, { pty: false }, (error, stream) => {
+                if (error) return finish(error);
+                stream.on('error', finish);
+                if (settled) {
+                    stream.destroy();
+                    return;
+                }
+                channel = stream;
+                stream.on('data', (chunk: Buffer) => { stdout += chunk.toString(); });
+                stream.stderr.on('data', (chunk: Buffer) => { stderr += chunk.toString(); });
+                stream.once('close', (code: number | undefined) => {
+                    finish(code ? Object.assign(new Error('Docker status command failed'), { code }) : undefined);
+                });
+            });
+        } catch (error) {
+            finish(error instanceof Error ? error : new Error(String(error)));
+        }
+    });
+}
+
+export function fetchRemoteDockerStatus(state: ClientState): Promise<DockerStatus> {
+    const active = pendingStatus.get(state);
+    if (active) return active;
+    let stage = 'ready';
+    let code: unknown;
+    const signal = subscriptions.get(state)?.signal;
+    const result = collectDockerStatus(state, (failedStage, error) => {
+        if (stage !== 'ready') return;
+        stage = failedStage;
+        if (error instanceof Error && 'code' in error) code = error.code;
+    }, signal).then(status => {
+        if (signal?.aborted) return status;
+        if (!status.available && stage === 'ready') stage = 'version';
+        if (state.ws.readyState === WebSocket.OPEN && lastPollStage.get(state) !== stage) {
+            if (stage !== 'ready') {
+                logger.warn(status.available ? '远端 Docker 状态采集不完整' : '远端 Docker 不可用',
+                    { connectionId: state.dbConnectionId, stage, code });
+            } else if (lastPollStage.has(state)) {
+                logger.info('远端 Docker 状态采集已恢复', { connectionId: state.dbConnectionId });
+            }
+            lastPollStage.set(state, stage);
+        }
+        return status;
+    }).finally(() => { if (pendingStatus.get(state) === result) pendingStatus.delete(state); });
+    pendingStatus.set(state, result);
+    return result;
+}
+
+async function collectDockerStatus(state: ClientState, recordFailure: (stage: string, error: unknown) => void, signal?: AbortSignal): Promise<DockerStatus> {
     if (!state || !state.sshClient) {
-        logger.warn('无法采集 Docker 状态：SSH 客户端不可用', { sessionId: state?.ws?.sessionId });
         return { available: false, containers: [] };
     }
 
@@ -30,63 +113,31 @@ export async function fetchRemoteDockerStatus(state: ClientState): Promise<{ ava
 
     try {
         const versionCommand = "docker version --format '{{.Server.Version}}'";
-        const { stdout: versionStdout, stderr: versionStderr } = await new Promise<{ stdout: string; stderr: string }>((resolve, reject) => {
-            let stdout = '';
-            let stderr = '';
-            if (!state.sshClient) {
-                return reject(new Error('SSH client disconnected before command execution.'));
-            }
-            state.sshClient.exec(versionCommand, { pty: false }, (err, stream) => {
-                if (err) return reject(err);
-                stream.on('data', (data: Buffer) => { stdout += data.toString(); });
-                stream.stderr.on('data', (data: Buffer) => { stderr += data.toString(); });
-                stream.on('close', () => resolve({ stdout, stderr }));
-                stream.on('error', (execErr: Error) => reject(execErr));
-            });
-        });
+        const { stdout: versionStdout, stderr: versionStderr } = await runStatusCommand(state, versionCommand, signal);
 
         if (versionStderr.includes('command not found') ||
             versionStderr.includes('permission denied') ||
             versionStderr.includes('Cannot connect to the Docker daemon')) {
-            logger.warn('Docker 版本检查表明远端 Docker 不可用', { sessionId: state.ws.sessionId });
             return { available: false, containers: [] };
-        } else if (versionStderr) {
-            logger.warn('Docker 版本检查产生标准错误输出', { sessionId: state.ws.sessionId, byteLength: Buffer.byteLength(versionStderr) });
         }
 
         if (!versionStdout.trim()) {
-            logger.warn('Docker 版本检查没有输出，视为不可用', { sessionId: state.ws.sessionId });
             return { available: false, containers: [] };
         }
-    } catch (error: any) {
-        logger.error('执行 Docker 版本检查失败', { sessionId: state.ws.sessionId, error });
+    } catch (error) {
+        recordFailure('version', error);
         return { available: false, containers: [] };
     }
 
     try {
         const psCommand = "docker ps -a --no-trunc --format '{{json .}}'";
-        const { stdout: psStdout, stderr: psStderr } = await new Promise<{ stdout: string; stderr: string }>((resolve, reject) => {
-            let stdout = '';
-            let stderr = '';
-            if (!state.sshClient) {
-                return reject(new Error('SSH client disconnected before command execution.'));
-            }
-            state.sshClient.exec(psCommand, { pty: false }, (err, stream) => {
-                if (err) return reject(err);
-                stream.on('data', (data: Buffer) => { stdout += data.toString(); });
-                stream.stderr.on('data', (data: Buffer) => { stderr += data.toString(); });
-                stream.on('close', () => resolve({ stdout, stderr }));
-                stream.on('error', (execErr: Error) => reject(execErr));
-            });
-        });
+        const { stdout: psStdout, stderr: psStderr } = await runStatusCommand(state, psCommand, signal);
 
         if (psStderr.includes('command not found') ||
             psStderr.includes('permission denied') ||
             psStderr.includes('Cannot connect to the Docker daemon')) {
-            logger.warn('Docker 列表查询表明远端 Docker 不可用', { sessionId: state.ws.sessionId });
+            recordFailure('list', undefined);
             return { available: false, containers: [] };
-        } else if (psStderr) {
-             logger.warn('Docker 列表查询产生标准错误输出', { sessionId: state.ws.sessionId, byteLength: Buffer.byteLength(psStderr) });
         }
 
         const lines = psStdout.trim() ? psStdout.trim().split('\n') : [];
@@ -94,6 +145,7 @@ export async function fetchRemoteDockerStatus(state: ClientState): Promise<{ ava
             .map(line => {
                 try {
                     const data = JSON.parse(line);
+                    if (typeof data.ID !== 'string' || !data.ID) throw new Error('Missing Docker container ID');
                     const container: DockerContainer = {
                         id: data.ID,
                         Names: typeof data.Names === 'string' ? data.Names.split(',') : (data.Names || []),
@@ -109,38 +161,25 @@ export async function fetchRemoteDockerStatus(state: ClientState): Promise<{ ava
                     };
                     return container;
                 } catch (parseError) {
-                    logger.error('解析 Docker 容器状态失败', { sessionId: state.ws.sessionId, error: parseError });
+                    recordFailure('list-parse', parseError);
                     return null;
                 }
             })
             .filter((container): container is DockerContainer => container !== null);
-    } catch (error: any) {
-        logger.error('执行 Docker 列表查询失败', { sessionId: state.ws.sessionId, error });
+    } catch (error) {
+        recordFailure('list', error);
         return { available: false, containers: [] };
     }
 
-    const runningContainerIds = allContainers.filter(c => c.State === 'running').map(c => c.id);
+    const hasRunningContainers = allContainers.some(c => c.State === 'running');
 
-    if (runningContainerIds.length > 0) {
+    if (hasRunningContainers) {
         try {
-            const statsCommand = `docker stats ${runningContainerIds.join(' ')} --no-stream --format '{{json .}}'`;
-            const { stdout: statsStdout, stderr: statsStderr } = await new Promise<{ stdout: string; stderr: string }>((resolve, reject) => {
-                let stdout = '';
-                let stderr = '';
-                if (!state.sshClient) {
-                    return reject(new Error('SSH client disconnected before command execution.'));
-                }
-                state.sshClient.exec(statsCommand, { pty: false }, (err, stream) => {
-                    if (err) return reject(err);
-                    stream.on('data', (data: Buffer) => { stdout += data.toString(); });
-                    stream.stderr.on('data', (data: Buffer) => { stderr += data.toString(); });
-                    stream.on('close', () => resolve({ stdout, stderr }));
-                    stream.on('error', (execErr: Error) => reject(execErr));
-                });
-            });
+            const statsCommand = `docker stats --no-stream --format '{{json .}}'`;
+            const { stdout: statsStdout, stderr: statsStderr } = await runStatusCommand(state, statsCommand, signal);
 
             if (statsStderr) {
-                logger.warn('Docker 指标查询产生标准错误输出', { sessionId: state.ws.sessionId, byteLength: Buffer.byteLength(statsStderr) });
+                recordFailure('stats', undefined);
             }
 
             const statsLines = statsStdout.trim() ? statsStdout.trim().split('\n') : [];
@@ -151,11 +190,11 @@ export async function fetchRemoteDockerStatus(state: ClientState): Promise<{ ava
                         statsMap.set(statsData.ID, statsData);
                     }
                 } catch (parseError) {
-                    logger.error('解析 Docker 指标状态失败', { sessionId: state.ws.sessionId, error: parseError });
+                    recordFailure('stats-parse', parseError);
                 }
             });
         } catch (error: any) {
-            logger.warn('执行 Docker 指标查询失败', { sessionId: state.ws.sessionId, error });
+            recordFailure('stats', error);
         }
     }
 
@@ -187,7 +226,9 @@ export async function handleDockerGetStatus(ws: AuthenticatedWebSocket, sessionI
         return;
     }
     try {
+        const subscription = subscriptions.get(state);
         const statusPayload = await fetchRemoteDockerStatus(state);
+        if (subscription?.signal.aborted) return;
         if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'docker:status:update', payload: statusPayload }));
     } catch (error: any) {
         logger.error('手动获取 Docker 状态失败', { userId: ws.userId, sessionId, error });
@@ -215,23 +256,20 @@ export async function handleDockerCommand(ws: AuthenticatedWebSocket, sessionId:
         return;
     }
     const { containerId, command } = payload || {};
-    if (!containerId || typeof containerId !== 'string' || !command || !['start', 'stop', 'restart', 'remove'].includes(command)) {
+    if (!isDockerContainerTarget(containerId) || !command || !['start', 'stop', 'restart', 'remove'].includes(command)) {
         logger.warn('收到无效的 Docker 命令请求', { userId: ws.userId, sessionId });
         if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'docker:command:error', payload: { command: command, message: 'Invalid containerId or command.' } }));
         return;
     }
 
-    logger.info('正在执行 Docker 命令', { userId: ws.userId, sessionId, operation: command });
+    let exitCode: number | null = null;
     try {
-        const cleanContainerId = containerId.replace(/[^a-zA-Z0-9_-]/g, '');
-        if (!cleanContainerId) throw new Error('Invalid container ID format after sanitization.');
-
         let dockerCliCommand: string;
         switch (command) {
-            case 'start': dockerCliCommand = `docker start ${cleanContainerId}`; break;
-            case 'stop': dockerCliCommand = `docker stop ${cleanContainerId}`; break;
-            case 'restart': dockerCliCommand = `docker restart ${cleanContainerId}`; break;
-            case 'remove': dockerCliCommand = `docker rm -f ${cleanContainerId}`; break;
+            case 'start': dockerCliCommand = `docker start ${containerId}`; break;
+            case 'stop': dockerCliCommand = `docker stop ${containerId}`; break;
+            case 'restart': dockerCliCommand = `docker restart ${containerId}`; break;
+            case 'remove': dockerCliCommand = `docker rm -f ${containerId}`; break;
             default: throw new Error(`Unsupported command: ${command}`);
         }
 
@@ -241,16 +279,11 @@ export async function handleDockerCommand(ws: AuthenticatedWebSocket, sessionId:
             }
             state.sshClient.exec(dockerCliCommand, { pty: false }, (err, stream) => {
                 if (err) return reject(err);
-                let stderr = '';
-                stream.stderr.on('data', (data: Buffer) => { stderr += data.toString(); });
+                stream.stderr.resume();
                 stream.on('close', (code: number | null) => {
-                    if (code === 0) {
-                        logger.info('Docker 命令执行成功', { sessionId, operation: command });
-                        resolve();
-                    } else {
-                        logger.error('Docker 命令执行失败', { sessionId, operation: command, exitCode: code, stderrByteLength: Buffer.byteLength(stderr) });
-                        reject(new Error(`Command failed with code ${code}. ${stderr || 'No stderr output.'}`));
-                    }
+                    exitCode = code;
+                    if (code === 0) resolve();
+                    else reject(new Error(`Command failed with code ${code}.`));
                 });
                 stream.on('error', (execErr: Error) => reject(execErr));
             });
@@ -265,7 +298,7 @@ export async function handleDockerCommand(ws: AuthenticatedWebSocket, sessionId:
         }, 500);
 
     } catch (error: any) {
-        logger.error('执行 Docker 命令失败', { userId: ws.userId, sessionId, operation: command, error });
+        logger.error('执行 Docker 命令失败', { connectionId: state.dbConnectionId, operation: command, exitCode, code: error?.code });
         if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'docker:command:error', payload: { command, containerId, message: `Failed to execute remote command: ${error.message}` } }));
     }
 }
@@ -281,31 +314,17 @@ export async function handleDockerGetStats(ws: AuthenticatedWebSocket, sessionId
         if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'docker:stats:error', payload: { containerId: payload?.containerId, message: 'SSH connection not active.' } }));
         return;
     }
-    if (!payload || !payload.containerId) {
+    if (!isDockerContainerTarget(payload?.containerId)) {
         logger.warn('收到无效的 Docker 指标请求', { userId: ws.userId, sessionId });
-        if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'docker:stats:error', payload: { containerId: payload?.containerId, message: 'Missing containerId.' } }));
+        if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'docker:stats:error', payload: { containerId: payload?.containerId, message: 'Invalid containerId or command.' } }));
         return;
     }
 
     const containerId = payload.containerId;
-    logger.info('正在获取 Docker 指标', { userId: ws.userId, sessionId });
     const command = `docker stats ${containerId} --no-stream --format '{{json .}}'`;
 
     try {
-        const execResult = await new Promise<{ stdout: string; stderr: string }>((resolve, reject) => {
-            let stdout = '';
-            let stderr = '';
-            if (!state.sshClient) {
-                return reject(new Error('SSH client disconnected before command execution.'));
-            }
-            state.sshClient.exec(command, { pty: false }, (err, stream) => {
-                if (err) return reject(err);
-                stream.on('data', (data: Buffer) => { stdout += data.toString(); });
-                stream.stderr.on('data', (data: Buffer) => { stderr += data.toString(); });
-                stream.on('close', () => resolve({ stdout, stderr }));
-                stream.on('error', (execErr: Error) => reject(execErr));
-            });
-        });
+        const execResult = await runStatusCommand(state, command);
 
         if (execResult.stderr) {
             logger.error('Docker 指标查询产生标准错误输出', { sessionId, stderrByteLength: Buffer.byteLength(execResult.stderr) });
@@ -335,113 +354,55 @@ export async function handleDockerGetStats(ws: AuthenticatedWebSocket, sessionId
     }
 }
 
-export async function startDockerStatusPolling(sessionId: string): Promise<void> {
-    if (!(await isDockerManagerEnabled())) {
-        logger.info('Docker 管理已禁用，跳过状态轮询', { sessionId });
-        return;
-    }
+export function stopDockerStatusPolling(sessionId: string): void {
     const state = clientStates.get(sessionId);
-    if (!state) {
-        logger.warn('无法为不存在的会话启动 Docker 状态轮询', { sessionId });
-        return;
-    }
+    if (!state) return;
+    subscriptions.get(state)?.abort();
+    subscriptions.delete(state);
+    pendingStatus.delete(state);
+    clearInterval(state.dockerStatusIntervalId);
+    delete state.dockerStatusIntervalId;
+}
 
-    const DOCKER_STATUS_BUFFERED_AMOUNT_LIMIT = 512 * 1024;
-
-    logger.info('正在启动 Docker 状态轮询', { sessionId });
-    let dockerPollIntervalMs = DEFAULT_DOCKER_STATUS_INTERVAL_SECONDS * 1000;
+export async function startDockerStatusPolling(sessionId: string): Promise<void> {
+    const state = clientStates.get(sessionId);
+    if (!state || subscriptions.has(state)) return;
+    const subscription = new AbortController();
+    subscriptions.set(state, subscription);
+    if (!(await isDockerManagerEnabled()) || subscription.signal.aborted) return;
+    let seconds = DEFAULT_DOCKER_STATUS_INTERVAL_SECONDS;
     try {
-        const intervalSetting = await settingsService.getSetting('dockerStatusIntervalSeconds');
-        if (intervalSetting) {
-            const intervalSeconds = parseInt(intervalSetting, 10);
-            if (!isNaN(intervalSeconds) && intervalSeconds >= 1) {
-                dockerPollIntervalMs = intervalSeconds * 1000;
-                logger.info('已应用 Docker 状态轮询间隔', { sessionId, intervalMs: dockerPollIntervalMs });
-            } else {
-                 logger.warn('Docker 状态轮询间隔无效，使用默认值', { sessionId, intervalMs: dockerPollIntervalMs });
-            }
-        } else {
-            logger.info('未配置 Docker 状态轮询间隔，使用默认值', { sessionId, intervalMs: dockerPollIntervalMs });
-        }
-    } catch (settingError) {
-         logger.error('读取 Docker 状态轮询间隔失败，使用默认值', { sessionId, intervalMs: dockerPollIntervalMs, error: settingError });
+        const value = Number(await settingsService.getSetting('dockerStatusIntervalSeconds'));
+        if (Number.isInteger(value) && value >= 1 && value <= 2_147_483) seconds = value;
+    } catch (error) {
+        logger.warn('读取 Docker 状态轮询间隔失败', { connectionId: state.dbConnectionId, error });
     }
+    if (subscription.signal.aborted || clientStates.get(sessionId) !== state || state.ws.readyState !== WebSocket.OPEN || state.dockerStatusIntervalId) return;
 
-    // Clear existing interval if any, to prevent multiple pollers for the same session
-    if (state.dockerStatusIntervalId) {
-        clearInterval(state.dockerStatusIntervalId);
-        logger.info('已清除旧的 Docker 状态轮询', { sessionId });
-    }
-
-    const dockerIntervalId = setInterval(async () => {
-        const currentState = clientStates.get(sessionId); // Re-fetch state in case it changed (e.g., disconnected)
-        if (!currentState || currentState.ws.readyState !== WebSocket.OPEN || !currentState.sshClient) {
-            logger.info('Docker 状态轮询因会话不可用而停止', { sessionId });
-            clearInterval(dockerIntervalId);
-            if (currentState && currentState.dockerStatusIntervalId === dockerIntervalId) { // Ensure we only delete our own interval ID
-                delete currentState.dockerStatusIntervalId;
-            }
-            return;
-        }
-        if (currentState.ws.bufferedAmount > DOCKER_STATUS_BUFFERED_AMOUNT_LIMIT) {
-            return;
-        }
+    let collecting = false;
+    const stop = () => {
+        clearInterval(timer);
+        if (state.dockerStatusIntervalId === timer) delete state.dockerStatusIntervalId;
+    };
+    const current = () => state.dockerStatusIntervalId === timer && clientStates.get(sessionId) === state
+        && state.ws.readyState === WebSocket.OPEN && !!state.sshClient;
+    const poll = async () => {
+        if (!current()) return stop();
+        if (collecting || state.ws.bufferedAmount > 512 * 1024) return;
+        collecting = true;
         try {
-            if (!(await isDockerManagerEnabled())) {
-                logger.info('Docker 管理已禁用，停止状态轮询', { sessionId });
-                clearInterval(dockerIntervalId);
-                if (currentState.dockerStatusIntervalId === dockerIntervalId) {
-                    delete currentState.dockerStatusIntervalId;
-                }
-                return;
-            }
-            const statusPayload = await fetchRemoteDockerStatus(currentState);
-            if (currentState.ws.readyState === WebSocket.OPEN) { // Check again before sending
-                currentState.ws.send(JSON.stringify({ type: 'docker:status:update', payload: statusPayload }));
-            }
-            if (!statusPayload.available) {
-                logger.info('Docker 不可用，停止状态轮询', { sessionId });
-                clearInterval(dockerIntervalId);
-                if (currentState.dockerStatusIntervalId === dockerIntervalId) {
-                    delete currentState.dockerStatusIntervalId;
-                }
-            }
-        } catch (error: any) {
-            logger.error('Docker 状态轮询获取失败', { sessionId, error });
-            // Optionally send an error to the client if polling fails consistently,
-            // but be mindful of flooding the client with errors.
-            // if (currentState.ws.readyState === WebSocket.OPEN) {
-            //     currentState.ws.send(JSON.stringify({ type: 'docker:status:error', payload: { message: `Polling error: ${error.message}` } }));
-            // }
+            if (!(await isDockerManagerEnabled()) || !current()) return stop();
+            const status = await fetchRemoteDockerStatus(state);
+            if (!current()) return stop();
+            state.ws.send(JSON.stringify({ type: 'docker:status:update', payload: status }));
+            if (!status.available) stop();
+        } catch (error) {
+            logger.error('Docker 状态轮询失败', { connectionId: state.dbConnectionId, error });
+        } finally {
+            collecting = false;
         }
-    }, dockerPollIntervalMs);
-    state.dockerStatusIntervalId = dockerIntervalId;
-
-    // Initial fetch
-    const initialState = clientStates.get(sessionId);
-    if (initialState && initialState.ws.readyState === WebSocket.OPEN && initialState.sshClient) {
-        logger.info('正在初次获取 Docker 状态', { sessionId });
-        try {
-            const statusPayload = await fetchRemoteDockerStatus(initialState);
-            if (initialState.ws.readyState === WebSocket.OPEN) { // Check again
-                initialState.ws.send(JSON.stringify({ type: 'docker:status:update', payload: statusPayload }));
-            }
-            if (!statusPayload.available && initialState.dockerStatusIntervalId) {
-                logger.info('初次获取发现 Docker 不可用，停止状态轮询', { sessionId });
-                clearInterval(initialState.dockerStatusIntervalId);
-                delete initialState.dockerStatusIntervalId;
-            }
-        } catch (error: any) {
-            logger.error('初次获取 Docker 状态失败', { sessionId, error });
-            if (initialState.ws.readyState === WebSocket.OPEN) {
-                 const errorMessage = error.message || 'Unknown error during initial fetch';
-                 const isUnavailable = errorMessage.includes('command not found') || errorMessage.includes('Cannot connect to the Docker daemon');
-                 if (isUnavailable) {
-                     initialState.ws.send(JSON.stringify({ type: 'docker:status:update', payload: { available: false, containers: [] } }));
-                 } else {
-                     initialState.ws.send(JSON.stringify({ type: 'docker:status:error', payload: { message: `Initial Docker status fetch failed: ${errorMessage}` } }));
-                 }
-            }
-        }
-    }
+    };
+    const timer = setInterval(poll, seconds * 1000);
+    state.dockerStatusIntervalId = timer;
+    await poll();
 }

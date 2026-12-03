@@ -26,7 +26,7 @@ import {
 import { SshSuspendService } from '../ssh-suspend/ssh-suspend.service';
 import { SftpService } from '../sftp/sftp.service';
 import { requestClientConnectionCleanup } from './utils';
-import { flushSshOutput, scheduleSshOutput } from './ssh-output-buffer';
+import { drainSshOutput, scheduleSshOutput } from './ssh-output-buffer';
 import { clientStates } from './state';
 import { temporaryLogStorageService } from '../ssh-suspend/temporary-log-storage.service';
 import { buildSshInputDataPrefix, parseSshInputFastPath } from './ssh-input-fast-path';
@@ -70,7 +70,7 @@ import {
     handleSshResumeSuccess
 } from './handlers/ssh.handler';
 import {
-    handleDockerGetStatus,
+    handleDockerGetStatus, startDockerStatusPolling, stopDockerStatusPolling,
     handleDockerCommand,
     handleDockerGetStats
 } from './handlers/docker.handler';
@@ -221,6 +221,13 @@ export function initializeConnectionHandler(wss: WebSocketServer, sshSuspendServ
                                 break;
 
                             // Docker Cases
+                            case 'docker:subscribe':
+                                if (sessionId) void startDockerStatusPolling(sessionId).catch(error =>
+                                    logger.error('Docker 订阅失败', { connectionId: state?.dbConnectionId, error }));
+                                break;
+                            case 'docker:unsubscribe':
+                                if (sessionId) stopDockerStatusPolling(sessionId);
+                                break;
                             case 'docker:get_status':
                                 await handleDockerGetStatus(ws, sessionId);
                                 break;
@@ -323,16 +330,16 @@ export function initializeConnectionHandler(wss: WebSocketServer, sshSuspendServ
                                         result.channel.on('data', (data: Buffer) => {
                                             scheduleSshOutput(newSessionState, data);
                                         });
-                                        result.channel.on('close', () => {
-                                            flushSshOutput(newSessionState, { force: true });
+                                        result.channel.on('close', async () => {
+                                            await drainSshOutput(newSessionState);
                                             logger.info('恢复的 SSH 会话通道已关闭', { sessionId: newFrontendSessionId });
                                             if (ws.readyState === WebSocket.OPEN) {
                                                 ws.send(JSON.stringify({ type: 'ssh:disconnected', payload: { sessionId: newFrontendSessionId } }));
                                             }
                                             requestClientConnectionCleanup(newFrontendSessionId);
                                         });
-                                         result.sshClient.on('error', (err: Error) => {
-                                            flushSshOutput(newSessionState, { force: true });
+                                         result.sshClient.on('error', async (err: Error) => {
+                                            await drainSshOutput(newSessionState);
                                             logger.error('恢复后的 SSH 客户端发生错误', { sessionId: newFrontendSessionId, error: err });
                                             if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'ssh:error', payload: { sessionId: newFrontendSessionId, error: err.message } }));
                                             requestClientConnectionCleanup(newFrontendSessionId);

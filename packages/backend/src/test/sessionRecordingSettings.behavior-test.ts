@@ -11,9 +11,9 @@ const administrator = { runtime: 'web' as const, userId: 101, username: 'admin',
 const ordinaryUser = { runtime: 'web' as const, userId: 102, username: 'user', systemRole: 'user' as const };
 
 const run = async () => {
-  const { getDbInstance, runDb } = await import('../database/connection');
+  const { getDbInstance, runDb, getDb } = await import('../database/connection');
   const { settingsService } = await import('../settings/settings.service');
-  const { startSessionRecording, finishSessionRecording } = await import('../session-recording/session-recording.service');
+  const { startSessionRecording, finishSessionRecording, stopRecordingCleanup } = await import('../session-recording/session-recording.service');
   let db: Awaited<ReturnType<typeof getDbInstance>> | undefined;
   try {
     db = await getDbInstance();
@@ -43,10 +43,32 @@ const run = async () => {
       undefined,
       'mobile sessions must not create recordings even when the global switch is enabled',
     );
+    process.env.RECORDING_RETENTION_DAYS = '1';
+    await runDb(db, `WITH RECURSIVE numbers(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM numbers WHERE n < 68)
+      INSERT INTO session_recordings (id,connection_id,connection_name,protocol,started_at,ended_at,status,relative_path)
+      SELECT 'old-'||n,1,'old','SSH',1,2,'completed','old-'||n FROM numbers`);
     const recorder = await startSessionRecording({ connectionId: 1, connectionName: 'enabled', protocol: 'SSH' });
     assert.ok(recorder, 'opening the switch must restore recording for new sessions');
+    recorder.recordOutput(Buffer.from('first prompt'));
     await finishSessionRecording(recorder);
+    const deadline = Date.now() + 5000;
+    while (await getDb(db, "SELECT id FROM session_recordings WHERE id LIKE 'old-%' LIMIT 1")) {
+      assert.ok(Date.now() < deadline, 'background cleanup must continue beyond one batch');
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    const { readRecordingEvents } = await import('../session-recording/session-recorder');
+    const events = await readRecordingEvents(path.join(tempDir, 'session-recordings'), recorder.relativePath);
+    assert.ok(events.some(event => event.type === 'output' && Buffer.from(event.data, 'base64').toString() === 'first prompt'));
+    const { listRecordingPruneBatch } = await import('../session-recording/session-recording.repository');
+    await runDb(db, `INSERT INTO session_recordings (id,connection_id,connection_name,protocol,started_at,ended_at,status,relative_path,byte_count)
+      VALUES ('cap-old',1,'old','SSH',1,2,'completed','cap-old',80),
+             ('cap-new',1,'new','SSH',2,3,'completed','cap-new',70)`);
+    const recent = await getDb<{total:number}>(db, "SELECT SUM(byte_count) AS total FROM session_recordings WHERE id NOT LIKE 'cap-%'");
+    assert.deepEqual((await listRecordingPruneBatch(null, (recent?.total ?? 0) + 70, 0)).map(row => row.id), ['cap-old']);
+    process.env.RECORDING_MIN_FREE_BYTES = String(Number.MAX_SAFE_INTEGER);
+    assert.equal(await startSessionRecording({ connectionId: 1, connectionName: 'low disk', protocol: 'SSH' }), undefined);
   } finally {
+    await stopRecordingCleanup();
     if (db) await new Promise<void>((resolve, reject) => db!.close(error => error ? reject(error) : resolve()));
     fs.rmSync(tempDir, { recursive: true, force: true });
   }

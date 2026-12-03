@@ -41,3 +41,22 @@ export function appendToBoundedQueue<T>(
   nextPendingBytes += valueBytes;
   return { pendingBytes: nextPendingBytes, droppedBytes, accepted: true };
 }
+
+const OUTPUT_QUEUE_CHUNK_BYTES = 16 * 1024;
+
+export function forEachTerminalOutputChunk(
+  data: string | Uint8Array,
+  enqueue: (chunk: string | Uint8Array) => void,
+): void {
+  if (!data.length) return;
+  for (let offset = 0; offset < data.length; offset += OUTPUT_QUEUE_CHUNK_BYTES) {
+    const end = Math.min(data.length, offset + OUTPUT_QUEUE_CHUNK_BYTES);
+    if (typeof data === 'string') {
+      enqueue(data.slice(offset, end));
+      continue;
+    }
+    const part = offset === 0 && end === data.length ? data : data.subarray(offset, end);
+    // Avoid retaining a large backing store when earlier chunks leave the bounded queue.
+    enqueue(data.buffer.byteLength > Math.max(256, part.length * 2) ? new Uint8Array(part) : part);
+  }
+}

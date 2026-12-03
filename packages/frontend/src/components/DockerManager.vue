@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from 'vue';
+import { computed, ref, watch, onMounted, onActivated, onDeactivated } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useSessionStore } from '../stores/session.store';
 import { useSettingsStore } from '../stores/settings.store';
@@ -18,6 +18,16 @@ const activeSshSession = computed(() => activeSession.value?.kind === 'ssh' ? ac
 
 // --- Get Docker Manager Instance from Active Session ---
 const dockerManager = computed(() => activeSshSession.value?.dockerManager);
+
+const visible = ref(false);
+onMounted(() => { visible.value = true; });
+onActivated(() => { visible.value = true; });
+onDeactivated(() => { visible.value = false; });
+watch(() => visible.value && !activeSshSession.value?.wsManager.isNativeSsh ? dockerManager.value : undefined,
+  (manager, _, onCleanup) => {
+    if (manager) onCleanup(manager.showPanel());
+  });
+
 
 // --- Computed properties based on Docker Manager state ---
 const containers = computed(() => dockerManager.value?.containers.value ?? []);

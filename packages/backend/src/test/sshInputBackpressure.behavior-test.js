@@ -1,0 +1,16 @@
+const assert = require('node:assert/strict');
+const { EventEmitter } = require('node:events');
+const { writeSshInput, clearSshInputQueue } = require('../websocket/ssh-input-writer');
+const received = [], recorded = [], notices = [];
+const stream = Object.assign(new EventEmitter(), { write(data) { received.push(Buffer.from(data)); return false; } });
+const state = { isShellReady: true, ws: {readyState: 1, send: m => notices.push(JSON.parse(m))}, sshShellStream: stream, sessionRecorder: {recordInput: b => recorded.push(Buffer.from(b))} };
+const input = Buffer.from('😀中文abc'.repeat(20000));
+writeSshInput(state, input);
+assert.ok(received[0].length <= 65536);
+writeSshInput(state, Buffer.alloc(8 * 1024 * 1024));
+assert.equal(notices.length, 1);
+assert.deepEqual(recorded, received);
+while (state.pendingSshInputByteCount) stream.emit('drain');
+assert.deepEqual(Buffer.concat(received), input);
+assert.deepEqual(recorded, received);
+clearSshInputQueue(state);

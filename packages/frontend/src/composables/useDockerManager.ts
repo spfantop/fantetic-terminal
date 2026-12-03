@@ -3,7 +3,7 @@ import { useI18n } from 'vue-i18n';
 import { useSettingsStore } from '../stores/settings.store';
 import { storeToRefs } from 'pinia';
 import type { WebSocketMessage, MessagePayload } from '../types/websocket.types';
-import { useLayoutStore } from '../stores/layout.store';
+
 
 // --- Interfaces (Copied from DockerManager.vue) ---
 interface PortInfo {
@@ -66,7 +66,7 @@ export function createDockerManager(sessionId: string, wsDeps: DockerManagerDepe
     const isDockerAvailable = ref(true); // Assume available until checked
     const expandedContainerIds = ref<Set<string>>(new Set());
     const initialLoadDone = ref(false);
-    let refreshInterval: ReturnType<typeof setInterval> | null = null;
+    const visiblePanels = ref(0);
     let wsUnsubscribeHooks: (() => void)[] = [];
 
     // --- Settings Store ---
@@ -81,19 +81,6 @@ export function createDockerManager(sessionId: string, wsDeps: DockerManagerDepe
         if (wsUnsubscribeHooks.length > 0) {
             wsUnsubscribeHooks.forEach(unsub => unsub());
             wsUnsubscribeHooks = [];
-        }
-    };
-
-    const stopRefreshInterval = () => {
-        if (refreshInterval) {
-            clearInterval(refreshInterval);
-            refreshInterval = null;
-        }
-    };
-
-    const startRefreshInterval = () => {
-        if (!refreshInterval && dockerManagerEnabledBoolean.value && isDockerAvailable.value) {
-            refreshInterval = setInterval(requestDockerStatus, 15000);
         }
     };
 
@@ -112,11 +99,9 @@ export function createDockerManager(sessionId: string, wsDeps: DockerManagerDepe
             isDockerAvailable.value = false;
             expandedContainerIds.value.clear();
             initialLoadDone.value = false;
-            stopRefreshInterval();
             return;
         }
         if (!force && !isDockerAvailable.value) {
-            stopRefreshInterval();
             return;
         }
 
@@ -144,9 +129,6 @@ export function createDockerManager(sessionId: string, wsDeps: DockerManagerDepe
             if (payload && typeof payload.available === 'boolean') {
                 isDockerAvailable.value = payload.available;
                 if (payload.available && Array.isArray(payload.containers)) {
-                    if (isConnected.value) {
-                        startRefreshInterval();
-                    }
                     containers.value = payload.containers as DockerContainer[];
                     error.value = null;
 
@@ -171,14 +153,12 @@ export function createDockerManager(sessionId: string, wsDeps: DockerManagerDepe
                     containers.value = [];
                     error.value = null;
                     expandedContainerIds.value.clear();
-                    stopRefreshInterval();
                 }
             } else {
                 isDockerAvailable.value = false;
                 containers.value = [];
                 error.value = t('dockerManager.error.invalidResponse');
                 expandedContainerIds.value.clear();
-                stopRefreshInterval();
             }
         });
 
@@ -190,7 +170,6 @@ export function createDockerManager(sessionId: string, wsDeps: DockerManagerDepe
             isDockerAvailable.value = false;
             containers.value = [];
             expandedContainerIds.value.clear();
-            stopRefreshInterval();
         });
 
         const unsubCommandError = onMessage('docker:command:error', (payload, message) => {
@@ -252,89 +231,32 @@ export function createDockerManager(sessionId: string, wsDeps: DockerManagerDepe
         isDockerAvailable.value = false;
         expandedContainerIds.value.clear();
         initialLoadDone.value = false;
-        stopRefreshInterval();
         clearWsListeners();
     };
 
-    // Reset state function
-    const resetStateAndInterval = () => {
-        containers.value = [];
-        isLoading.value = false;
-        error.value = null;
-        isDockerAvailable.value = true; // Assume available until checked
-        expandedContainerIds.value.clear();
-        initialLoadDone.value = false;
-
-        if (refreshInterval) {
-            stopRefreshInterval();
-        }
-        clearWsListeners();
-    };
-
-    // Watch for connection changes to manage listeners and interval
-    watch(isConnected, (newIsConnected, oldIsConnected) => {
-        if (newIsConnected) {
-            // 只有当Docker管理器在布局中时才设置监听器和定时器
-            const layoutStore = useLayoutStore();
-            if (dockerManagerEnabledBoolean.value && layoutStore.usedPanes.has('dockerManager')) {
-                // Connection established
-                setupWsListeners();
-                isDockerAvailable.value = true;
-                requestDockerStatus(true); // Fetch initial status
-
-                // Start refresh interval (consider if backend pushes updates reliably)
-                startRefreshInterval();
-            } else {
-            }
-        } else {
-            // Connection lost
-            resetStateAndInterval();
-            // Set error state to indicate disconnection
-            error.value = t('dockerManager.error.sshDisconnected');
-            isDockerAvailable.value = false; // Assume unavailable when disconnected
-        }
-    }, { immediate: false }); // Don't run immediately, let initial connect trigger it
-
-    watch(dockerManagerEnabledBoolean, (enabled) => {
-        const layoutStore = useLayoutStore();
-        if (!enabled) {
-            resetDockerDisabledState();
-            return;
-        }
-        if (isConnected.value && layoutStore.usedPanes.has('dockerManager')) {
+    const stopWatching = watch(
+        () => visiblePanels.value > 0 && isConnected.value && dockerManagerEnabledBoolean.value,
+        (visible, _, onCleanup) => {
+            if (!visible) return;
             setupWsListeners();
+            isLoading.value = true;
             isDockerAvailable.value = true;
-            requestDockerStatus(true);
-            startRefreshInterval();
-        }
-    });
-
-    // Cleanup function to be called when the session ends
-    const cleanup = () => {
-        resetStateAndInterval(); // Clears listeners and interval
+            sendMessage({ type: 'docker:subscribe', sessionId });
+            // A resumed WebSocket opens before its server-side SSH session is attached.
+            const onSshReady = onMessage('ssh:connected', () => sendMessage({ type: 'docker:subscribe', sessionId }));
+            onCleanup(() => {
+                onSshReady();
+                if (isConnected.value) sendMessage({ type: 'docker:unsubscribe', sessionId });
+                resetDockerDisabledState();
+            });
+        },
+        { immediate: true, flush: 'sync' },
+    );
+    const showPanel = () => {
+        visiblePanels.value++;
+        return () => { visiblePanels.value--; };
     };
-
-    // --- Initial Setup ---
-    // If already connected when this manager is created, set up listeners and fetch data.
-    // This handles cases where the manager is created after the WS connection is live.
-    if (!dockerManagerEnabledBoolean.value) {
-        resetDockerDisabledState();
-    } else if (isConnected.value) {
-        // 只有当Docker管理器在布局中时才设置监听器和定时器
-        const layoutStore = useLayoutStore();
-        if (layoutStore.usedPanes.has('dockerManager')) {
-            setupWsListeners();
-            isDockerAvailable.value = true;
-            requestDockerStatus(true);
-            startRefreshInterval();
-        } else {
-        }
-    } else {
-         // Set initial state for disconnected status
-         error.value = t('dockerManager.error.sshDisconnected');
-         isDockerAvailable.value = false;
-    }
-
+    const cleanup = () => stopWatching();
 
     // --- Exposed Interface ---
     return {
@@ -352,6 +274,7 @@ export function createDockerManager(sessionId: string, wsDeps: DockerManagerDepe
 
         // Lifecycle
         cleanup,
+        showPanel,
     };
 }
 

@@ -58,15 +58,17 @@ const wideRenderLine = {
   loadCell: (_column: number, cell: typeof sourceCell) => cell,
 };
 const wideRowFactory: { createRow: (...args: unknown[]) => unknown } = { createRow: () => undefined };
+let trimHistory: (count: number) => void = () => undefined;
+let resizeTerminal: () => void = () => undefined;
 const wideTerminal = {
   onWriteParsed: (listener: () => void) => {
     invalidateAttachedWideLine = listener;
     return { dispose() {} };
   },
-  onResize: () => ({ dispose() {} }),
+  onResize: (listener: () => void) => { resizeTerminal = listener; return { dispose() {} }; },
   _core: {
     _renderService: { _renderer: { value: { _rowFactory: wideRowFactory } } },
-    _bufferService: { buffer: { lines: { length: 1, get: (index: number) => index === 0 ? wideRenderLine : undefined } } },
+    _bufferService: { buffer: { ybase: 0, lines: { onTrim: (listener: (count: number) => void) => { trimHistory = listener; return { dispose() {} }; }, length: 1, get: (index: number) => index === 0 ? wideRenderLine : undefined } } },
   },
 };
 const attachedWideHighlighter = createTerminalRenderHighlighter(() => options);
@@ -102,6 +104,24 @@ assert.equal(
   undefined,
   'a changed row must not retain stale highlight styles from the previous write',
 );
+
+wideTerminal._core._bufferService.buffer.ybase = 2;
+wideRowFactory.createRow(wideRenderLine, 0);
+const historyTranslations = wideLineTranslations;
+for (let write = 0; write < 50; write++) {
+  invalidateAttachedWideLine();
+  wideRowFactory.createRow(wideRenderLine, 0);
+}
+assert.equal(wideLineTranslations - historyTranslations, 0, 'stable scrollback should reuse column mappings across writes');
+
+trimHistory(1);
+invalidateAttachedWideLine();
+wideText = 'ERROR';
+wideRowFactory.createRow(wideRenderLine, 0);
+assert.equal(wideLineTranslations - historyTranslations, 1, 'a recycled line must be checked again');
+resizeTerminal();
+wideRowFactory.createRow(wideRenderLine, 0);
+assert.equal(wideLineTranslations - historyTranslations, 2, 'reflow must clear cached positions');
 
 let wrappedLineTranslations = 0;
 const wrappedLineList = Array.from({ length: 64 }, (_, index) => ({

@@ -78,7 +78,8 @@ export function createWebSocketConnectionManager(
     let pendingSshInputCharCount = 0;
     let sshInputFlushTimer: ReturnType<typeof setTimeout> | null = null;
     const SSH_INPUT_BUFFERED_AMOUNT_LIMIT = 256 * 1024;
-    const SSH_INPUT_PENDING_CHAR_LIMIT = 256 * 1024;
+    const SSH_INPUT_FRAME_CHARS = 16 * 1024;
+    const SSH_INPUT_PENDING_CHAR_LIMIT = 8 * 1024 * 1024;
     const SSH_INPUT_FLUSH_DELAY = 4;
     const SSH_INPUT_BACKPRESSURE_FLUSH_DELAY = 16;
     const APP_LATENCY_PROBE_INTERVAL_MS = 15000;
@@ -630,7 +631,10 @@ export function createWebSocketConnectionManager(
         currentWs.send(serializeSshInputMessage(targetSessionId, data));
     };
 
+    const notifyInputRejected = () => dispatchMessage('ssh:input-rejected', {}, { type: 'ssh:input-rejected' });
+
     const clearPendingSshInput = () => {
+        if (pendingSshInputCharCount) notifyInputRejected();
         if (sshInputFlushTimer !== null) {
             clearTimeout(sshInputFlushTimer);
             sshInputFlushTimer = null;
@@ -661,18 +665,35 @@ export function createWebSocketConnectionManager(
         }
 
         if (pendingSshInputBuffer.length === 0) return;
-        const data = pendingSshInputBuffer.length === 1 ? pendingSshInputBuffer[0] : pendingSshInputBuffer.join('');
-        pendingSshInputBuffer.length = 0;
-        pendingSshInputSessionId = '';
-        pendingSshInputCharCount = 0;
+        let data = '';
+        let consumed = 0;
+        while (consumed < pendingSshInputBuffer.length && data.length < SSH_INPUT_FRAME_CHARS) {
+            const next = pendingSshInputBuffer[consumed];
+            let take = Math.min(next.length, SSH_INPUT_FRAME_CHARS - data.length);
+            // Each frame is encoded independently, so keep surrogate pairs together.
+            if (take < next.length && /[\uD800-\uDBFF]/.test(next.charAt(take - 1))) take--;
+            if (!take) break;
+            data += next.slice(0, take);
+            if (take === next.length) consumed++;
+            else {
+                pendingSshInputBuffer[consumed] = next.slice(take);
+                break;
+            }
+        }
+        pendingSshInputBuffer.splice(0, consumed);
+        pendingSshInputCharCount -= data.length;
 
         try {
             connectionDiagnostics.value.sentSshInputFrames += 1;
             sendSshInputFrame(currentWs, targetSessionId, data);
         } catch (error) {
             connectionDiagnostics.value.sendFailureCount += 1;
+            if (!pendingSshInputCharCount) notifyInputRejected();
+            clearPendingSshInput();
             console.error(`[WebSocket ${instanceSessionId}] 刷新 SSH 输入队列失败:`, error, { sessionId: targetSessionId, length: data.length });
         }
+        if (pendingSshInputCharCount) schedulePendingSshInputFlush(targetSessionId);
+        else pendingSshInputSessionId = '';
     }
 
     const enqueuePendingSshInput = (targetSessionId: string, data: string) => {
@@ -681,16 +702,14 @@ export function createWebSocketConnectionManager(
             if (pendingSshInputBuffer.length > 0) clearPendingSshInput();
         }
 
+        if (pendingSshInputCharCount + data.length > SSH_INPUT_PENDING_CHAR_LIMIT) {
+            notifyInputRejected();
+            return;
+        }
         pendingSshInputSessionId = targetSessionId;
         pendingSshInputBuffer.push(data);
         connectionDiagnostics.value.queuedSshInputFrames += 1;
         pendingSshInputCharCount += data.length;
-        if (pendingSshInputCharCount > SSH_INPUT_PENDING_CHAR_LIMIT) {
-            const merged = pendingSshInputBuffer.join('');
-            pendingSshInputBuffer.length = 0;
-            pendingSshInputBuffer.push(merged);
-            pendingSshInputCharCount = merged.length;
-        }
         schedulePendingSshInputFlush(targetSessionId);
     };
 
@@ -745,13 +764,14 @@ export function createWebSocketConnectionManager(
     };
 
     const sendSshInput = (targetSessionId: string, data: string) => {
+        if (!data.length) return;
         const currentWs = ws.value;
         if (!currentWs || currentWs.readyState !== WebSocket.OPEN) {
             console.warn(`[WebSocket ${instanceSessionId}] 无法发送 SSH 输入，连接未打开。状态: ${connectionStatus.value}, ReadyState: ${currentWs?.readyState}`);
             return;
         }
 
-        if (pendingSshInputBuffer.length > 0 || currentWs.bufferedAmount > SSH_INPUT_BUFFERED_AMOUNT_LIMIT) {
+        if (data.length > SSH_INPUT_FRAME_CHARS || pendingSshInputBuffer.length > 0 || currentWs.bufferedAmount > SSH_INPUT_BUFFERED_AMOUNT_LIMIT) {
             enqueuePendingSshInput(targetSessionId, data);
             return;
         }
@@ -765,6 +785,7 @@ export function createWebSocketConnectionManager(
                 currentWs.send(serializeSshInputMessage(targetSessionId, data));
             } catch (jsonError) {
                 connectionDiagnostics.value.sendFailureCount += 1;
+                notifyInputRejected();
                 console.error(`[WebSocket ${instanceSessionId}] 发送 SSH 输入失败:`, jsonError, { binaryError, sessionId: targetSessionId, length: data.length });
             }
         }

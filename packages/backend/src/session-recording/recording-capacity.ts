@@ -31,8 +31,8 @@ export const resolveRecordingCapacityConfig = (
   minimumFreeBytes: readNonNegativeInteger(environment.RECORDING_MIN_FREE_BYTES, DEFAULT_MINIMUM_FREE_BYTES),
 });
 
-export const readAvailableBytes = (directoryPath: string): number => {
-  const stats = fs.statfsSync(directoryPath);
+export const readAvailableBytes = async (directoryPath: string): Promise<number> => {
+  const stats = await fs.promises.statfs(directoryPath);
   const available = Number(stats.bavail) * Number(stats.bsize);
   if (!Number.isFinite(available) || available < 0) {
     throw new Error('Unable to determine available recording disk space.');

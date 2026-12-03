@@ -118,7 +118,17 @@ const startChild = (name, command, args, options = {}) => {
   const child = spawn(command, args, { stdio: ['ignore', 'pipe', 'pipe'], ...options });
   children.set(name, child);
   forwardOutput(child, name);
-  child.once('error', error => emit('error', name, '进程无法启动', { error: error.message }));
+  child.on('error', error => {
+    // A failed spawn has no pid and may never emit exit.
+    if (child.pid === undefined) {
+      children.delete(name);
+      if (shutdownController.isStopping()) return;
+      emit('error', name, '进程无法启动', { code: error.code, error: error.message });
+      shutdown(`spawnError:${name}`, 1);
+      return;
+    }
+    emit('error', name, '子进程操作失败', { code: error.code, error: error.message });
+  });
   child.once('exit', (code, signal) => {
     children.delete(name);
     if (!shutdownController.isStopping()) {
@@ -233,6 +243,7 @@ if (require.main === module) {
 }
 
 module.exports = {
+  startChild,
   createShutdownController,
   forwardOutput,
   normalizeLogLine,

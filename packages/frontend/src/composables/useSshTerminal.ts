@@ -13,7 +13,7 @@ import { debugLog } from './useDebugLog';
 import { useSettingsStore } from '../stores/settings.store';
 import { useAppearanceStore } from '../stores/appearance.store';
 import { useUiNotificationsStore } from '../stores/uiNotifications.store';
-import { appendToBoundedQueue } from '../utils/boundedTerminalOutput';
+import { appendToBoundedQueue, forEachTerminalOutputChunk } from '../utils/boundedTerminalOutput';
 import { createTerminalRenderHighlighter } from '../utils/terminalRenderHighlighter';
 import { resolveTerminalHighlightRulesForTheme } from '../utils/terminalOutputHighlighter';
 import {
@@ -101,7 +101,6 @@ export function createSshTerminalManager(sessionId: string, wsDeps: SshTerminalD
     const OUTPUT_FRAME_BUDGET_MIN_BYTES = 16 * 1024;
     const OUTPUT_FRAME_BUDGET_DEFAULT_BYTES = 64 * 1024;
     const OUTPUT_FRAME_BUDGET_MAX_BYTES = 128 * 1024;
-    const OUTPUT_QUEUE_CHUNK_BYTES = 16 * 1024;
     const OUTPUT_FRAME_BUDGET_CHUNKS = 16;
     let outputFrameBudgetBytes = OUTPUT_FRAME_BUDGET_DEFAULT_BYTES;
     const INTERACTIVE_BASE64_DECODE_LENGTH = 4 * 1024;
@@ -336,13 +335,7 @@ export function createSshTerminalManager(sessionId: string, wsDeps: SshTerminalD
 
     const enqueueTerminalOutput = (data: string | Uint8Array) => {
         const outputLength = getOutputLength(data);
-        const chunkList: (string | Uint8Array)[] = [];
-        for (let offset = 0; offset < outputLength; offset += OUTPUT_QUEUE_CHUNK_BYTES) {
-            chunkList.push(data.slice(offset, offset + OUTPUT_QUEUE_CHUNK_BYTES));
-        }
-        if (chunkList.length === 0) chunkList.push(data);
-
-        for (const chunk of chunkList) {
+        forEachTerminalOutputChunk(data, chunk => {
             if (pendingOutputBytes + getOutputLength(chunk) > MAX_PENDING_OUTPUT_BYTES && pendingOutputHeadIndex > 0) {
                 pendingOutputBuffer.splice(0, pendingOutputHeadIndex);
                 pendingOutputHeadIndex = 0;
@@ -353,7 +346,7 @@ export function createSshTerminalManager(sessionId: string, wsDeps: SshTerminalD
             });
             pendingOutputBytes = result.pendingBytes;
             if (result.droppedBytes > 0) notifyOutputTruncation();
-        }
+        });
         return outputLength;
     };
 
@@ -894,6 +887,9 @@ export function createSshTerminalManager(sessionId: string, wsDeps: SshTerminalD
         unregisterHandlers.push(onMessage('ssh:terminal-ready', handleSshConnected));
         unregisterHandlers.push(onMessage('ssh:disconnected', handleSshDisconnected));
         unregisterHandlers.push(onMessage('ssh:error', handleSshError));
+        unregisterHandlers.push(onMessage('ssh:input-rejected', () => {
+            uiNotificationsStore.addNotification({ type: 'warning', message: getTerminalText('inputRejected') });
+        }));
         unregisterHandlers.push(onMessage('ssh:status', handleSshStatus));
         unregisterHandlers.push(onMessage('telnet:output', handleSshOutput));
         unregisterHandlers.push(onMessage('telnet:connected', handleSshConnected));

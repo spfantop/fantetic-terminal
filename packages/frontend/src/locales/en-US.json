@@ -530,6 +530,7 @@
       "reconnectingMsg": "Attempting to reconnect...",
       "disconnectMsg": "Connection disconnected: {reason}",
       "genericErrorMsg": "Connection error: {message}",
+      "inputRejected": "Terminal input was not fully sent. Check what the remote session received.",
       "outputTruncated": "Terminal output exceeded the safe backlog limit. Older content was truncated.",
       "unknownReason": "Unknown reason",
       "unknownSshError": "Unknown terminal error",

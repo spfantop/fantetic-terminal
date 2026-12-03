@@ -1,3 +1,4 @@
+import { isDockerContainerTarget } from './container-target';
 import { exec } from 'child_process';
 import { promisify } from 'util';
 import { createLogger } from '../logging/logger';
@@ -159,38 +160,33 @@ export class DockerService {
    * @param command 命令 ('start', 'stop', 'restart', 'remove')
    */
   async executeContainerCommand(containerId: string, command: DockerCommand): Promise<void> {
+    if (!isDockerContainerTarget(containerId)) {
+      throw new Error('Invalid container ID format.');
+    }
     const available = await this.checkDockerAvailability();
     if (!available) {
       throw new Error('Docker is not available.');
     }
 
-    // 参数校验和清理，防止命令注入
-    const cleanContainerId = containerId.replace(/[^a-zA-Z0-9_-]/g, '');
-     if (!cleanContainerId) {
-         throw new Error('Invalid container ID format.');
-     }
-
     let dockerCliCommand: string;
     switch (command) {
       case 'start':
-        dockerCliCommand = `docker start ${cleanContainerId}`;
+        dockerCliCommand = `docker start ${containerId}`;
         break;
       case 'stop':
-        dockerCliCommand = `docker stop ${cleanContainerId}`;
+        dockerCliCommand = `docker stop ${containerId}`;
         break;
       case 'restart':
-        dockerCliCommand = `docker restart ${cleanContainerId}`;
+        dockerCliCommand = `docker restart ${containerId}`;
         break;
       case 'remove':
         // 使用 -f 强制删除正在运行的容器，对应前端的 'down' 意图
-        dockerCliCommand = `docker rm -f ${cleanContainerId}`;
+        dockerCliCommand = `docker rm -f ${containerId}`;
         break;
       default:
-        logger.error('Received unsupported Docker command', { command });
         throw new Error(`Unsupported Docker command: ${command}`);
     }
 
-    logger.info('Executing Docker container operation', { command });
     try {
       const { stdout, stderr } = await execAsync(dockerCliCommand, { timeout: this.commandTimeout });
       if (stderr) {

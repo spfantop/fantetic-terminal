@@ -144,7 +144,7 @@ assert.match(terminalSource, /terminalSearchResultLabel/, 'search result count s
 assert.match(terminalSource, /searchTerminalBuffer/, 'large-buffer search should use the yielding scanner');
 assert.match(terminalSource, /scheduleTerminalSearchRefresh/, 'resize should invalidate cached search row positions');
 assert.match(terminalSource, /terminalSearchGeneration \+= 1/, 'resize should invalidate in-flight search results');
-assert.match(terminalSource, /position.row - terminal.buffer.active.viewportY/, 'active search decoration should use the current viewport origin');
+assert.match(terminalSource, /buffer.baseY \+ buffer.cursorY/, 'active search decoration should use the absolute cursor row');
 assert.match(terminalSource, /scrollbar-visible/, 'scrollbar visibility should be user-interaction driven');
 assert.match(terminalSource, /terminalPointerInsideViewport/, 'hover keeps the scrollbar visible while dragging');
 assert.match(terminalSource, /searchScrollMargin/, 'search navigation leaves the match below the search popover');
@@ -159,5 +159,46 @@ assert.match(
 assert.match(terminalSource, /@click="findTerminalSearchPrevious"/);
 assert.match(terminalSource, /@submit\.prevent="findTerminalSearchNext"/);
 assert.match(terminalSource, /@click="closeTerminalSearch"/);
+
+
+const wrapped = await searchTerminalBuffer({
+  getLine: row => ({ translateToString: () => row ? 'ROR' : 'ER', isWrapped: row === 1 }),
+  lineCount: 2, cols: 3, term: 'ERROR', caseSensitive: true,
+});
+assert.deepEqual(wrapped.positions, [{row: 0, col: 0, length: 6}]);
+let cellReads = 0;
+const dense = await searchTerminalBuffer({
+  getLine: row => row ? undefined : ({
+    translateToString: () => 'x'.repeat(1024),
+    getCell: () => { cellReads++; return { getChars: () => 'x', getWidth: () => 1 }; },
+  }),
+  lineCount: 1, term: 'x', caseSensitive: true, cols: 1024,
+});
+assert.equal(dense.count, 1024);
+assert.equal(cellReads, 1024);
+const wide = await searchTerminalBuffer({
+  getLine: row => row ? undefined : ({
+    translateToString: () => '中é文',
+    getCell: column => ({
+      getChars: () => column === 2 ? 'é' : column === 0 ? '中' : '文',
+      getWidth: () => column === 2 ? 1 : 2,
+    }),
+  }),
+  lineCount: 1, term: 'é文', caseSensitive: true, cols: 8,
+});
+assert.deepEqual(wide.positions, [{ row: 0, col: 2, length: 3 }]);
+const lastPage = await searchTerminalBuffer({
+  getLine: () => ({ translateToString: () => 'ERROR' }),
+  lineCount: 2100, term: 'ERROR', caseSensitive: true, positionOffset: 2000,
+});
+assert.equal(lastPage.count, 2100);
+assert.equal(lastPage.positions.at(-1)?.row, 2099);
+
+const trailingSpace = await searchTerminalBuffer({
+  getLine: row => row === 0 ? { translateToString: trim => trim ? 'ER' : 'ER ' } :
+    row === 1 ? { translateToString: () => 'ROR', isWrapped: true } : undefined,
+  lineCount: 2, cols: 3, term: 'ERROR', caseSensitive: true,
+});
+assert.equal(trailingSpace.count, 0);
 
 console.log('terminal search behavior ok');
