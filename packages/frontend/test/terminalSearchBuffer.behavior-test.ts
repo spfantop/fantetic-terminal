@@ -1,4 +1,5 @@
 import { strict as assert } from 'node:assert';
+import { searchTerminalBuffer } from '../src/utils/terminalSearch';
 import { Terminal } from '@xterm/xterm';
 import { captureSearchBuffer, terminalRangeMatches } from '../src/utils/terminalSearchBuffer';
 
@@ -7,7 +8,8 @@ export async function checkLiveSearchBuffer() {
   const write = (s: string) => new Promise<void>(resolve => term.write(s, resolve));
   try {
     await write('ok\r\nERROR\r\nok\r\n');
-    const captured = captureSearchBuffer(term);
+    let updates = 0;
+    const captured = captureSearchBuffer(term, () => { updates++; });
     await write('new\r\n');
     assert.equal(terminalRangeMatches(term, 1, 0, 5, 'ERROR', true), false);
     assert.equal(terminalRangeMatches(term, 0, 0, 5, 'ERROR', true), true);
@@ -15,9 +17,26 @@ export async function checkLiveSearchBuffer() {
     assert.equal(captured.getLine(1)?.translateToString(true), 'ERROR');
     assert.equal(captured.getLine(0), undefined);
     assert.equal(captured.changed(), true);
+    assert.ok(updates > 0, "live count must be invalidated on output");
     term.resize(12, 2);
     assert.equal(captured.valid(), false);
     captured.dispose();
+    await write('\x1bcERROR A\r\nERROR B');
+    const scan = (snapshot: ReturnType<typeof captureSearchBuffer>, yieldToHost: () => Promise<void>) =>
+      searchTerminalBuffer({ ...snapshot, term: 'ERROR', caseSensitive: true, chunkLines: 1, yieldToHost });
+    const first = captureSearchBuffer(term);
+    let overwritten = false;
+    await scan(first, async () => {
+      if (overwritten) return;
+      overwritten = true;
+      await write('\x1b[1;1H\x1b[2Kok');
+    });
+    assert.equal(first.changed(), true);
+    first.dispose();
+    const stable = captureSearchBuffer(term);
+    assert.equal((await scan(stable, async () => {})).count, 1);
+    assert.equal(stable.changed(), false);
+    stable.dispose();
   } finally {
     term.dispose();
   }

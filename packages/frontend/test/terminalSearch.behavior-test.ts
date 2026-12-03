@@ -225,5 +225,24 @@ const initial = await searchTerminalBuffer(wrappedPages);
 const resumed = await searchTerminalBuffer({ ...wrappedPages, positionOffset: 2, pageIndex: initial.pageIndex });
 const baseline = await searchTerminalBuffer({ ...wrappedPages, positionLimit: 10 });
 assert.deepEqual([...initial.positions, ...resumed.positions], baseline.positions);
-console.log('terminal search behavior ok');
+const anchorScan = (row: number, direction: 'next' | 'previous') => searchTerminalBuffer({
+  ...indexedOptions, anchor: { row, col: 0, direction },
+});
+assert.equal((await anchorScan(1, 'next')).anchorIndex, 2);
+assert.equal((await anchorScan(2000, 'previous')).anchorIndex, 1999);
+assert.equal((await anchorScan(9999, 'next')).anchorIndex, 0);
+assert.equal((await anchorScan(0, 'previous')).anchorIndex, 9999);
+const logs = ['ERROR A', 'ERROR B'];
+const latest = {
+  cols: 80, term: 'ERROR', caseSensitive: true,
+  getLine: (row: number) => row < logs.length ? { translateToString: () => logs[row] } : undefined,
+};
+const beforeAppend = await searchTerminalBuffer({ ...latest, lineCount: logs.length });
+logs.push('ERROR C');
+const nextAfterAppend = await searchTerminalBuffer({
+  ...latest, lineCount: logs.length,
+  anchor: { ...beforeAppend.positions[1], direction: 'next' },
+});
+assert.equal(nextAfterAppend.positions[nextAfterAppend.anchorIndex!].row, 2);
 await (await import('./terminalSearchBuffer.behavior-test')).checkLiveSearchBuffer();
+console.log('terminal search behavior ok');

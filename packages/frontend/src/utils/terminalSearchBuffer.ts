@@ -1,14 +1,17 @@
 import type { Terminal } from '@xterm/xterm';
 
 // Anchor near the newest line so rolling scrollback can still resolve earlier surviving rows.
-export function captureSearchBuffer(term: Terminal) {
+export function captureSearchBuffer(term: Terminal, onChanged?: () => void) {
   const buffer = term.buffer.active;
   const cols = term.cols;
   const lineCount = buffer.length;
   const anchorRow = lineCount - 1;
   const marker = buffer.type === 'normal' ? term.registerMarker(anchorRow - buffer.baseY - buffer.cursorY) : undefined;
   let dirty = false;
-  const parsed = term.onWriteParsed(() => { dirty = true; });
+  const parsed = term.onWriteParsed(() => {
+    dirty = true;
+    onChanged?.();
+  });
   const valid = () => term.cols === cols && buffer === term.buffer.active && !marker?.isDisposed;
   const liveRow = (row: number) => row + (marker ? marker.line - anchorRow : 0);
   return {

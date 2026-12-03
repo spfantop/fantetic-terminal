@@ -52,8 +52,11 @@ type SearchPageIndex = {
   starts: Array<{ row: number; offset: number }>;
 };
 
+export type TerminalSearchAnchor = { row: number; col: number; direction: 'next' | 'previous' | 'current' };
+
 export type TerminalBufferSearchResult = {
   count: number;
+  anchorIndex?: number;
   positions: Array<{ row: number; col: number; length: number }>;
   truncated: boolean;
   pageIndex?: SearchPageIndex;
@@ -68,6 +71,7 @@ type TerminalBufferSearchOptions = {
   chunkLines?: number;
   positionLimit?: number;
   positionOffset?: number;
+  anchor?: TerminalSearchAnchor;
   pageIndex?: SearchPageIndex;
   cols?: number;
   yieldToHost?: () => Promise<void>;
@@ -79,18 +83,19 @@ const defaultYieldToHost = () => new Promise<void>(resolve => setTimeout(resolve
 export async function searchTerminalBuffer({
   getLine, lineCount, term, caseSensitive, signal, cols = 0,
   chunkLines = TERMINAL_SEARCH_CHUNK_LINES, positionLimit = TERMINAL_SEARCH_POSITION_LIMIT,
-  positionOffset = 0, pageIndex, yieldToHost = defaultYieldToHost, onProgress,
+  positionOffset = 0, anchor, pageIndex, yieldToHost = defaultYieldToHost, onProgress,
 }: TerminalBufferSearchOptions): Promise<TerminalBufferSearchResult> {
   const positions: TerminalBufferSearchResult['positions'] = [];
   if (!term) return { count: 0, positions, truncated: false };
   const matcher = new RegExp(term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), caseSensitive ? 'gu' : 'giu');
-  const cached = pageIndex && pageIndex.term === term && pageIndex.caseSensitive === caseSensitive
+  const cached = !anchor && pageIndex && pageIndex.term === term && pageIndex.caseSensitive === caseSensitive
     && pageIndex.cols === cols && pageIndex.lineCount === lineCount && pageIndex.positionLimit === positionLimit
     ? pageIndex : undefined;
   const page = Math.floor(positionOffset / positionLimit);
   const checkpoint = cached?.starts[page];
   const startsByPage = [{ row: 0, offset: 0 }];
   let count = checkpoint ? page * positionLimit : 0;
+  let anchorIndex: number | undefined;
   let tail = '';
   let tailStarts: number[] = [];
   let tailEnds: number[] = [];
@@ -109,7 +114,8 @@ export async function searchTerminalBuffer({
     const combined = tail + text;
     const resumeOffset = row === checkpoint?.row ? checkpoint.offset : 0;
     matcher.lastIndex = resumeOffset;
-    const needsCoordinates = positions.length < positionLimit && (
+    const checkAnchor = anchor && Math.abs(row - anchor.row) <= term.length;
+    const needsCoordinates = (positions.length < positionLimit || checkAnchor) && (
       !!next?.isWrapped || matcher.test(combined)
     );
     const starts = tailStarts;
@@ -135,6 +141,12 @@ export async function searchTerminalBuffer({
         positions.push({ row: Math.floor(start / stride), col: start % stride,
           length: ends[matcher.lastIndex - 1] - start });
       }
+      if (anchor) {
+        const order = checkAnchor ? starts[match.index] - (anchor.row * stride + anchor.col) : row - anchor.row;
+        if (anchor.direction === 'previous' && order < 0) anchorIndex = count;
+        if (anchor.direction === 'next' && order > 0 && anchorIndex === undefined) anchorIndex = count;
+        if (anchor.direction === 'current' && order === 0) anchorIndex = count;
+      }
       count++;
       consumed = matcher.lastIndex;
       if (cached && checkpoint && (positions.length === positionLimit || count === cached.count)) {
@@ -158,6 +170,7 @@ export async function searchTerminalBuffer({
   const total = cached?.count ?? count;
   if (!signal?.aborted) onProgress?.(total);
   return {
+    anchorIndex: anchor && count ? anchorIndex ?? (anchor.direction === 'next' ? 0 : anchor.direction === 'previous' ? count - 1 : -1) : undefined,
     count: total, positions, truncated: total > positions.length,
     pageIndex: signal?.aborted ? undefined : cached ?? {
       term, caseSensitive, cols, lineCount, positionLimit, count, starts: startsByPage,
