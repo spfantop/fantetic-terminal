@@ -15,6 +15,15 @@ async function run() {
   ] as const) {
     const server = new Server({ hostKeys: [hostKey] }, connection => {
       connection.on('error', () => { /* Client outcome is asserted below. */ });
+      connection.on('ready', () => {
+        connection.on('session', accept => {
+          accept().on('exec', (acceptExec, rejectExec, info) => {
+            if (info.command !== 'echo alive') return rejectExec();
+            const channel = acceptExec();
+            channel.end('alive');
+          });
+        });
+      });
       connection.on('authentication', context => {
         if (method === 'password' && context.method === 'password') {
           return context.password === 'a*b' ? context.accept() : context.reject(['password']);
@@ -46,7 +55,26 @@ async function run() {
     let client: Client | undefined;
     try {
       client = await establishSshConnection({ id: -1, name: 'Interactive test', host: '127.0.0.1', port: address.port, username: 'test', auth_method: 'password', password, authentication }, 2000);
+      assert.ok(client.listenerCount('error') > 0, 'SSH handoff must retain an error handler until close');
       assert.equal(promptCount, expectedPrompts);
+      if (method === 'password' && expectedPrompts === 0) {
+        const hop = { id: 'hop', host: '127.0.0.1', port: address.port, username: 'test', auth_method: 'password' as const, password: 'wrong' };
+        await assert.rejects(establishSshConnection({
+          id: -1, name: 'Jump test', host: '127.0.0.1', port: address.port, username: 'test',
+          auth_method: 'password', connection_proxy_setting: 'jump', jump_chain: [hop],
+        }, 2000), { level: 'client-authentication' });
+        const activeClient = client;
+        const output = await new Promise<string>((resolve, reject) => {
+          activeClient.exec('echo alive', (error, stream) => {
+            if (error) return reject(error);
+            let text = '';
+            stream.on('data', (chunk: Buffer) => { text += chunk.toString(); });
+            stream.once('error', reject);
+            stream.once('close', () => resolve(text));
+          });
+        });
+        assert.equal(output, 'alive');
+      }
     } finally {
       client?.destroy();
       await new Promise<void>(resolve => server.close(() => resolve()));

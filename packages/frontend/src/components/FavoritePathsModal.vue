@@ -237,8 +237,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <!-- New single root element -->
-  <div>
+  <div class="relative z-[1002] text-foreground">
     <!-- Favorite Paths Dropdown -->
     <div
       v-if="isVisible"

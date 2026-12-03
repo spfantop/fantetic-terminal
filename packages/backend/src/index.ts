@@ -316,17 +316,20 @@ drainRegistry.register('release', 'single-node-lease', () => {
 const shutdown = (reason: string): Promise<void> => {
     if (shutdownPromise) return shutdownPromise;
     shutdownPromise = (async () => {
-        console.log(`[Lifecycle] 正在关闭服务，原因: ${reason}`);
+        const startedAt = Date.now();
         await drainRegistry.drain(reason);
-        console.log('[Lifecycle] 服务已安全关闭。');
+        logger.info('后端资源清理完成', { reason, elapsedMs: Date.now() - startedAt, exitCode: process.exitCode });
     })();
     return shutdownPromise;
 };
 
-installProcessLifecycle({
+const lifecycle = installProcessLifecycle({
     process,
     shutdown,
-    logError: error => console.error('[Lifecycle] 致命错误:', error),
+    logError: error => logger.error('后端进程故障', { error }),
+    onFatalTimeout: (reason, elapsedMs) => logger.error('后端退出超时', {
+        reason, elapsedMs, exitCode: 1, resource: drainRegistry.activeResource() ?? 'process-handles',
+    }),
 });
 
 // --- 主程序启动流程 ---
@@ -356,10 +359,4 @@ const main = async () => {
     stopBackupScheduler = scheduler.stop;
 };
 
-main().catch(async error => {
-    console.error("启动过程中发生未处理的错误:", error);
-    process.exitCode = 1;
-    await shutdown('startupFailure').catch(shutdownError => {
-        console.error('[Lifecycle] 启动失败后的资源清理也失败:', shutdownError);
-    });
-});
+main().catch(lifecycle.startupFailed);

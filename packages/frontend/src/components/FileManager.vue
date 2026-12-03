@@ -1615,7 +1615,7 @@ const handleOpenEditorClick = () => {
               </button>
               <button
                 class="flex items-center justify-center w-7 h-7 text-text-secondary rounded transition-colors duration-200 disabled:opacity-50 disabled:cursor-not-allowed hover:enabled:bg-black/10 hover:enabled:text-foreground"
-                @click.stop="handleItemClick($event, { filename: '..', longname: '..', attrs: { isDirectory: true, isFile: false, isSymbolicLink: false, size: 0, uid: 0, gid: 0, mode: 0, atime: 0, mtime: 0 } })"
+                @click.stop="handleItemAction(parentDirectoryItem)"
                 :disabled="!currentSftpManager || !props.wsDeps.isConnected.value || currentSftpManager?.currentPath?.value === '/' || isEditingPath"
                 :title="t('fileManager.actions.parentDirectory')"
                 :aria-label="t('fileManager.actions.parentDirectory')"
@@ -1658,6 +1658,8 @@ const handleOpenEditorClick = () => {
               <!-- Favorite Paths Button -->
               <button
                   ref="favoritePathsButtonRef"
+                  :title="t('favoritePaths.open')"
+                  :aria-expanded="showFavoritePathsModal"
                   class="flex items-center justify-center w-7 h-7 text-text-secondary rounded transition-colors duration-200 hover:enabled:bg-black/10 hover:enabled:text-foreground"
                   @click="toggleFavoritePathsModal"
                   :aria-label="t('favoritePaths.open')"
@@ -1665,12 +1667,14 @@ const handleOpenEditorClick = () => {
                   <i class="fas fa-star text-base"></i>
               </button>
               <!-- Favorite Paths Modal -->
-              <FavoritePathsModal
-                :is-visible="showFavoritePathsModal"
-                :trigger-element="favoritePathsButtonRef"
-                @close="showFavoritePathsModal = false"
-                @navigate-to-path="handleNavigateToPathFromFavorites"
-              />
+              <Teleport :to="contextMenuTeleportTarget">
+                <FavoritePathsModal
+                  :is-visible="showFavoritePathsModal"
+                  :trigger-element="favoritePathsButtonRef"
+                  @close="showFavoritePathsModal = false"
+                  @navigate-to-path="handleNavigateToPathFromFavorites"
+                />
+              </Teleport>
             </div>
             </div> 
 

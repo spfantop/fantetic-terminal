@@ -32,6 +32,7 @@ export const createGracefulDrainRegistry = ({
   const registrationList: DrainRegistration[] = [];
   let drainPromise: Promise<void> | null = null;
 
+  let activeResource: string | null = null;
   const register = (
     phase: GracefulDrainPhase,
     name: string,
@@ -49,6 +50,7 @@ export const createGracefulDrainRegistry = ({
         PHASE_ORDER[left.phase] - PHASE_ORDER[right.phase] || left.order - right.order);
 
       for (const registration of orderedRegistrationList) {
+        activeResource = registration.name;
         try {
           await registration.cleanup();
         } catch (error) {
@@ -57,6 +59,7 @@ export const createGracefulDrainRegistry = ({
         }
       }
 
+      activeResource = null;
       if (failureList.length > 0) {
         throw new GracefulDrainError(
           `Graceful drain failed for ${failureList.map(failure => failure.name).join(', ')} (${reason}).`,
@@ -67,5 +70,5 @@ export const createGracefulDrainRegistry = ({
     return drainPromise;
   };
 
-  return { drain, register };
+  return { drain, register, activeResource: () => activeResource };
 };

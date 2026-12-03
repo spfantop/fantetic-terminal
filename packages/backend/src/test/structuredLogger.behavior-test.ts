@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 
 import { runWithAuditContext, setAuditActor } from '../audit/audit-context';
-import { createLogger } from '../logging/logger';
+import { createLogger, connectionFailureContext } from '../logging/logger';
 
 const outputList: string[] = [];
 const logger = createLogger('SecurityTest', {
@@ -40,5 +40,16 @@ const correlatedRecord = JSON.parse(outputList[1]);
 assert.equal(correlatedRecord.requestId, 'req-trace-1');
 assert.equal(correlatedRecord.actorUserId, 7);
 assert.equal(correlatedRecord.actorRole, 'admin');
+
+const reset = Object.assign(new Error('read ECONNRESET password=hidden'), {
+  code: 'ECONNRESET', level: 'client-socket',
+});
+logger.warn('connection failed', connectionFailureContext(reset, 'connect'));
+const failure = JSON.parse(outputList[2]).context;
+assert.equal(failure.code, 'ECONNRESET');
+assert.equal(failure.stage, 'client-socket');
+assert.equal(failure.reason, 'read ECONNRESET password=[REDACTED]');
+assert.doesNotMatch(outputList[2], /hidden|stack/);
+assert.equal(connectionFailureContext(new Error('closed'), 'shell').stage, 'shell');
 
 console.log('structured logger behavior ok');

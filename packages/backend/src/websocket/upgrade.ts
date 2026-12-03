@@ -66,7 +66,6 @@ export function initializeUpgradeHandler(
             return;
         }
 
-        logger.info('收到 WebSocket 升级请求', { sourceIp: ipAddress, path: pathname, route });
 
         // @ts-ignore Express-session 类型问题
         sessionParser(request, {} as any, async () => {
@@ -116,7 +115,6 @@ export function initializeUpgradeHandler(
                 socket.destroy();
                 return;
             }
-            logger.info('WebSocket 升级认证成功', { userId: request.session.userId, path: pathname, route });
 
             // --- 根据路径处理升级 ---
             // 本地调试用/rdp-proxy，nginx反代用/ws/rdp-proxy
@@ -136,7 +134,6 @@ export function initializeUpgradeHandler(
                     return;
                 }
                 // RDP 代理路径 - 直接处理升级，连接逻辑在 'connection' 事件中处理
-                logger.info('处理远程桌面 WebSocket 升级', { userId: request.session.userId, route });
                 wss.handleUpgrade(request, socket, head, (ws) => {
                     const extWs = ws as AuthenticatedWebSocket;
                     extWs.userId = request.session.userId;
@@ -157,7 +154,6 @@ export function initializeUpgradeHandler(
                 });
             } else {
                 // 默认路径 (SSH, SFTP, Docker etc.) - 按原逻辑处理
-                logger.info('处理标准 WebSocket 升级', { userId: request.session.userId, route });
                 wss.handleUpgrade(request, socket, head, (ws) => {
                     const extWs = ws as AuthenticatedWebSocket;
                     extWs.userId = request.session.userId;

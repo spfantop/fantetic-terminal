@@ -218,9 +218,17 @@ assert.equal(
   'Both API and WebSocket proxy routes must preserve the external forwarded protocol',
 );
 
+const buildStages = singleImageDockerfile.split(/^FROM /m);
+for (const workspace of ['backend', 'frontend', 'remote-gateway']) {
+  const stage = buildStages.find(block => block.startsWith(`workspace-deps AS ${workspace}-builder`));
+  assert.ok(stage, `Missing independent build stage for ${workspace}`);
+  assert.deepEqual([...stage.matchAll(/^COPY packages\/([\w-]+)\/src /gm)].map(match => match[1]), [workspace]);
+  assert.ok(stage.includes(`RUN npm run build --workspace=@fantetic-terminal/${workspace}`));
+  assert.ok(singleImageDockerfile.includes(`COPY --from=${workspace}-builder /app/packages/${workspace}/dist `));
+}
 assert.match(singleImageDockerfile, /^FROM guacamole\/guacd:1\.6\.0@sha256:8974eaa9ba32f713daf311e7cc8cd7e4cdfba1edea39eed75524e78ef4b08f4f AS guacd-runtime$/m);
 assert.match(singleImageDockerfile, /COPY --from=guacd-runtime \/ \/opt\/guacd-runtime\//);
-assert.match(singleImageDockerfile, /COPY build-tools \.\/build-tools\//);
+assert.match(singleImageDockerfile, /COPY build-tools\/sync-frontend-version\.js build-tools\/check-frontend-bundle-budget\.js \.\/build-tools\//);
 assert.match(singleImageDockerfile, /nginx tini python3 make g\+\+/);
 assert.match(
   singleImageDockerfile,

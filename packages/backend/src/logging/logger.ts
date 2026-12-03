@@ -34,6 +34,17 @@ const sanitize = (value: unknown, seen = new WeakSet<object>(), depth = 0): unkn
   ]));
 };
 
+export const connectionFailureContext = (error: unknown, fallbackStage: string) => {
+  const stage = error instanceof Error && 'level' in error && typeof error.level === 'string'
+    ? error.level : fallbackStage;
+  const code = error instanceof Error && 'code' in error && typeof error.code === 'string'
+    ? error.code : undefined;
+  if (error instanceof Error && (code || stage !== fallbackStage)) {
+    return { stage, code, reason: error.message };
+  }
+  return { stage, error };
+};
+
 const defaultWrite = (level: LogLevel, line: string): void => {
   if (level === 'error') console.error(line);
   else if (level === 'warn') console.warn(line);

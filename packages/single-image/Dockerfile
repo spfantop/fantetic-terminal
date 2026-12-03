@@ -1,4 +1,4 @@
-FROM node:20 AS builder
+FROM node:20 AS workspace-deps
 
 WORKDIR /app
 
@@ -12,20 +12,25 @@ COPY packages/remote-gateway/patches ./packages/remote-gateway/patches
 
 RUN npm ci
 
-COPY build-tools ./build-tools/
 COPY packages/contracts/index.d.ts ./packages/contracts/
+
+FROM workspace-deps AS backend-builder
 COPY packages/backend/src ./packages/backend/src
 COPY packages/backend/tsconfig.json ./packages/backend/
 COPY packages/backend/html-presets ./packages/backend/html-presets
+RUN npm run build --workspace=@fantetic-terminal/backend
+
+FROM workspace-deps AS frontend-builder
+COPY build-tools/sync-frontend-version.js build-tools/check-frontend-bundle-budget.js ./build-tools/
 COPY packages/frontend/src ./packages/frontend/src
 COPY packages/frontend/public ./packages/frontend/public
 COPY packages/frontend/index.html packages/frontend/tsconfig.json packages/frontend/vite.config.ts ./packages/frontend/
+RUN npm run build --workspace=@fantetic-terminal/frontend
+
+FROM workspace-deps AS remote-gateway-builder
 COPY packages/remote-gateway/src ./packages/remote-gateway/src
 COPY packages/remote-gateway/tsconfig.json packages/remote-gateway/guacamole-lite.d.ts ./packages/remote-gateway/
-
-RUN npm run build --workspace=@fantetic-terminal/backend \
-    && npm run build --workspace=@fantetic-terminal/frontend \
-    && npm run build --workspace=@fantetic-terminal/remote-gateway
+RUN npm run build --workspace=@fantetic-terminal/remote-gateway
 
 # Debian does not provide a stable guacd package for every supported architecture.
 # Keep the official guacd userspace isolated so the Debian Node runtime is never
@@ -69,14 +74,14 @@ RUN apt-get update \
     && rm -rf ./node_modules/esbuild ./node_modules/@esbuild \
     && rm -f ./node_modules/.bin/esbuild
 
-COPY --from=builder /app/packages/backend/dist ./packages/backend/dist
-COPY --from=builder /app/packages/backend/src/locales ./packages/backend/dist/locales
-COPY --from=builder /app/packages/backend/html-presets ./packages/backend/html-presets
-COPY --from=builder /app/packages/frontend/dist /usr/share/nginx/html
-COPY --from=builder /app/packages/remote-gateway/dist ./packages/remote-gateway/dist
+COPY --from=backend-builder /app/packages/backend/dist ./packages/backend/dist
+COPY --from=backend-builder /app/packages/backend/src/locales ./packages/backend/dist/locales
+COPY --from=backend-builder /app/packages/backend/html-presets ./packages/backend/html-presets
+COPY --from=frontend-builder /app/packages/frontend/dist /usr/share/nginx/html
+COPY --from=remote-gateway-builder /app/packages/remote-gateway/dist ./packages/remote-gateway/dist
 # Production dependencies skip build-time patching. Preserve the verified patched module
 # produced in the build stage for the gateway's AES-GCM token handling.
-COPY --from=builder /app/packages/remote-gateway/node_modules/guacamole-lite ./packages/remote-gateway/node_modules/guacamole-lite
+COPY --from=remote-gateway-builder /app/packages/remote-gateway/node_modules/guacamole-lite ./packages/remote-gateway/node_modules/guacamole-lite
 COPY --from=guacd-runtime / /opt/guacd-runtime/
 
 COPY packages/single-image/nginx.conf /etc/nginx/conf.d/fantetic-terminal.conf

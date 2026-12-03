@@ -40,7 +40,7 @@ const createShutdownController = ({
   const shutdown = (reason, exitCode = 0) => {
     if (stopping) return false;
     stopping = true;
-    emitLog(exitCode === 0 ? 'info' : 'error', 'supervisor', '正在停止单镜像服务', { reason });
+    const startedAt = Date.now();
 
     const childList = listChildren();
     const exited = childList.map(child => new Promise(resolve => {
@@ -53,20 +53,23 @@ const createShutdownController = ({
 
     let finished = false;
     let forceTimer;
-    const finish = () => {
+    const finish = (forced = false) => {
       if (finished) return;
       finished = true;
       if (forceTimer) clearTimer(forceTimer);
+      emitLog(exitCode || forced ? 'error' : 'info', 'supervisor', '单镜像服务已停止', {
+        reason, exitCode, forced, elapsedMs: Date.now() - startedAt,
+      });
       exit(exitCode);
     };
 
     forceTimer = setTimer(() => {
       for (const child of listChildren()) child.kill('SIGKILL');
-      finish();
+      finish(true);
     }, forceTimeoutMs);
 
     for (const child of childList) child.kill('SIGTERM');
-    Promise.all(exited).then(finish);
+    Promise.all(exited).then(() => finish());
     return true;
   };
 
@@ -118,8 +121,10 @@ const startChild = (name, command, args, options = {}) => {
   child.once('error', error => emit('error', name, '进程无法启动', { error: error.message }));
   child.once('exit', (code, signal) => {
     children.delete(name);
-    emit(code === 0 && !signal ? 'info' : 'error', name, '进程已退出', { code, signal });
-    if (!shutdownController.isStopping()) shutdown(`childExit:${name}`, 1);
+    if (!shutdownController.isStopping()) {
+      emit('error', name, '子进程意外退出', { code, signal });
+      shutdown(`childExit:${name}`, 1);
+    }
   });
   return child;
 };

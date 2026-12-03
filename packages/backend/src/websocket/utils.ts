@@ -79,7 +79,7 @@ const cleanupClientConnectionImpl = async (sessionId: string | undefined) => { /
 
     const state = clientStates.get(sessionId);
     if (state) {
-        logger.info('开始清理 WebSocket 会话', { sessionId, userId: state.ws.userId, connectionId: state.dbConnectionId });
+        const startedAt = Date.now();
         await runWebSocketSessionCleanup({
             clearOutput: () => clearSshOutputQueue(state),
             clearInput: () => clearSshInputQueue(state),
@@ -90,24 +90,16 @@ const cleanupClientConnectionImpl = async (sessionId: string | undefined) => { /
             resolveSshOwnership: async () => {
                 state.openSshTerminal?.kill();
                 state.openSshTerminal = undefined;
-                const ownershipResult = await resolveSshSessionOwnership({
+                await resolveSshSessionOwnership({
                     sessionId,
                     userId: state.ws.userId,
                     state,
                     takeOver: details => sshSuspendService.takeOverMarkedSession(details),
                 });
-                if (ownershipResult === 'transferred') {
-                    logger.info('SSH 会话资源已移交给挂起 runtime', { sessionId });
-                } else if (ownershipResult === 'closed') {
-                    logger.info('SSH 会话资源已关闭', { sessionId });
-                } else if (state.isSuspendedByService) {
-                    logger.info('SSH 会话资源已由挂起 runtime 管理', { sessionId });
-                }
             },
             stopDockerPolling: () => {
                 if (state.dockerStatusIntervalId) {
                     clearInterval(state.dockerStatusIntervalId);
-                    logger.debug('已停止 WebSocket 会话的 Docker 状态轮询', { sessionId });
                 }
             },
             detachState: () => {
@@ -115,7 +107,7 @@ const cleanupClientConnectionImpl = async (sessionId: string | undefined) => { /
                 if (state.ws.sessionId === sessionId) delete state.ws.sessionId;
             },
         });
-        logger.info('WebSocket 会话清理完成', { sessionId });
+        logger.info('WebSocket 会话清理完成', { connectionId: state.dbConnectionId, durationMs: Date.now() - startedAt });
     } else {
         // console.warn(`[WebSocket Utils] cleanupClientConnection: No state found for session ID ${sessionId}.`);
     }

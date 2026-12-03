@@ -13,8 +13,8 @@ import { writeSshInput } from '../ssh-input-writer';
 import { appendSuspendLogBatch, createSuspendLogBatcher, flushSuspendLogBatcher } from '../suspend-log-batcher';
 import { AccessControlApplication } from '../../access-control/access-control.application';
 import { accessControlRepository } from '../../access-control/access-control.repository';
-import { startSessionRecording } from '../../session-recording/session-recording.service';
-import { createLogger } from '../../logging/logger';
+import { startSessionRecording, finishSessionRecording } from '../../session-recording/session-recording.service';
+import { createLogger, connectionFailureContext } from '../../logging/logger';
 import { encodeCoreServerMessage } from '../core-server-message';
 
 const accessControlApplication = new AccessControlApplication(accessControlRepository);
@@ -55,7 +55,6 @@ export async function handleSshConnect(
         return;
     }
 
-    logger.info('收到 SSH 连接请求', { userId: ws.userId, connectionId: dbConnectionId });
     if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'ssh:status', payload: '正在处理连接请求...' }));
 
     const clientIp = (request as any).clientIpAddress || 'unknown';
@@ -102,8 +101,34 @@ export async function handleSshConnect(
             supportsSshBinaryInput: payload?.clientCapabilities?.sshBinaryInput === true,
         };
         clientStates.set(newSessionId, newState);
+        let clientClosed = false;
+        sshClient.once('close', () => {
+            clientClosed = true;
+            flushSshOutput(newState, { force: true });
+            if (newState.suspendLogPath) {
+                flushSuspendLogBatcher(newState.suspendLogPath).catch(err => {
+                    logger.error('刷新挂起 SSH 会话记录失败', { sessionId: newSessionId, error: err });
+                });
+            }
+            requestClientConnectionCleanup(newSessionId);
+        });
+        sshClient.on('error', (err: Error) => {
+            if (clientClosed) return;
+            clientClosed = true;
+            flushSshOutput(newState, { force: true });
+            if (newState.suspendLogPath) {
+                flushSuspendLogBatcher(newState.suspendLogPath).catch(flushError => {
+                    logger.error('刷新挂起 SSH 会话记录失败', { sessionId: newSessionId, error: flushError });
+                });
+            }
+            logger.error('SSH 客户端连接发生错误', { connectionId: dbConnectionIdAsNumber, ...connectionFailureContext(err, 'session') });
+            if (ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({ type: 'ssh:error', payload: `SSH 连接错误: ${err.message}` }));
+            }
+            requestClientConnectionCleanup(newSessionId);
+        });
         try {
-            newState.sessionRecorder = await startSessionRecording({
+            const recorder = await startSessionRecording({
                 userId: ws.userId,
                 username: ws.username,
                 connectionId: dbConnectionIdAsNumber,
@@ -111,6 +136,12 @@ export async function handleSshConnect(
                 protocol: 'SSH',
                 ...(ws.isMobileClient ? { clientKind: 'mobile' as const } : {}),
             });
+            if (clientClosed || ws.readyState !== WebSocket.OPEN) {
+                await finishSessionRecording(recorder);
+                requestClientConnectionCleanup(newSessionId);
+                return;
+            }
+            newState.sessionRecorder = recorder;
         } catch (error) {
             logger.error('SSH 会话启动录像失败', { sessionId: newSessionId, connectionId: dbConnectionIdAsNumber, error });
             await auditLogService.logAction('SESSION_RECORDING_FAILURE', {
@@ -121,8 +152,11 @@ export async function handleSshConnect(
                 reason: error instanceof Error ? error.message : String(error),
             });
         }
-        logger.info('已创建 SSH 会话', { userId: ws.userId, sessionId: newSessionId, connectionId: dbConnectionIdAsNumber });
 
+        if (clientClosed || ws.readyState !== WebSocket.OPEN) {
+            requestClientConnectionCleanup(newSessionId);
+            return;
+        }
         if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'ssh:status', payload: 'SSH 连接成功，正在打开 Shell...' }));
         try {
             const defaultCols = payload?.cols || 80; // Use provided cols or default
@@ -154,7 +188,6 @@ export async function handleSshConnect(
                     return;
                 }
 
-                logger.info('SSH 会话 Shell 已打开', { sessionId: newSessionId, cols: defaultCols, rows: defaultRows });
                 newState.sshShellStream = stream;
                 newState.isShellReady = true;
 
@@ -186,7 +219,6 @@ export async function handleSshConnect(
                             logger.error('刷新挂起 SSH 会话记录失败', { sessionId: newSessionId, error: err });
                         });
                     }
-                    logger.info('SSH 会话 Shell 通道已关闭', { sessionId: newSessionId });
                     if (ws.readyState === WebSocket.OPEN) {
                         ws.send(JSON.stringify({ type: 'ssh:disconnected', payload: 'Shell 通道已关闭。' }));
                     }
@@ -219,7 +251,6 @@ export async function handleSshConnect(
                 });
 
                 sftpService.initializeSftpSession(newSessionId)
-                    .then(() => logger.info('SSH 会话的 SFTP 初始化成功', { sessionId: newSessionId }))
                     .catch(sftpInitError => logger.error('SSH 会话的 SFTP 初始化失败', { sessionId: newSessionId, error: sftpInitError }));
 
                 statusMonitorService.startStatusPolling(newSessionId);
@@ -233,32 +264,10 @@ export async function handleSshConnect(
             requestClientConnectionCleanup(newSessionId);
         }
 
-        sshClient.on('close', () => {
-            flushSshOutput(newState, { force: true });
-            if (newState.suspendLogPath) {
-                flushSuspendLogBatcher(newState.suspendLogPath).catch(err => {
-                    logger.error('刷新挂起 SSH 会话记录失败', { sessionId: newSessionId, error: err });
-                });
-            }
-            logger.info('SSH 客户端连接已关闭', { sessionId: newSessionId });
-            requestClientConnectionCleanup(newSessionId);
-        });
-        sshClient.on('error', (err: Error) => {
-            flushSshOutput(newState, { force: true });
-            if (newState.suspendLogPath) {
-                flushSuspendLogBatcher(newState.suspendLogPath).catch(flushError => {
-                    logger.error('刷新挂起 SSH 会话记录失败', { sessionId: newSessionId, error: flushError });
-                });
-            }
-            logger.error('SSH 客户端连接发生错误', { sessionId: newSessionId, error: err });
-            if (ws.readyState === WebSocket.OPEN) {
-                ws.send(JSON.stringify({ type: 'ssh:error', payload: `SSH 连接错误: ${err.message}` }));
-            }
-            requestClientConnectionCleanup(newSessionId);
-        });
+
 
     } catch (connectError: any) {
-        logger.error('SSH 连接失败', { userId: ws.userId, connectionId: dbConnectionId, error: connectError });
+        logger.error('SSH 连接失败', { userId: ws.userId, connectionId: dbConnectionId, ...connectionFailureContext(connectError, connInfo ? 'connect' : 'configuration') });
         auditLogService.logAction('SSH_CONNECT_FAILURE', {
             userId: ws.userId,
             username: ws.username,

@@ -7,7 +7,7 @@ import * as ConnectionRepository from './connection.repository';
 import { remoteDesktopGrantRegistry } from '../websocket/remote-desktop-grant';
 import { sendApiError } from '../security/api-error-envelope';
 import { resolveRemoteDesktopTokenFailure } from './remote-desktop-token-error';
-import { createLogger } from '../logging/logger';
+import { createLogger, connectionFailureContext } from '../logging/logger';
 import { readAuditContext } from '../audit/audit-context';
 
 const logger = createLogger('ConnectionsController');
@@ -259,7 +259,7 @@ export const testConnection = async (req: Request, res: Response): Promise<void>
         res.status(200).json({ success: true, message: '连接测试成功。', latency }); // 返回延迟
 
     } catch (error: any) {
-        logger.error('测试连接时发生错误', { connectionId: req.params.id, error });
+        logger.error('测试连接时发生错误', { connectionId: req.params.id, ...connectionFailureContext(error, 'test') });
         res.status(500).json({ success: false, message: error.message || '测试连接时发生内部服务器错误。' });
     }
 };
@@ -336,7 +336,7 @@ export const testUnsavedConnection = async (req: Request, res: Response): Promis
         res.status(200).json({ success: true, message: '连接测试成功。', latency });
 
     } catch (error: any) {
-        logger.error('测试未保存连接时发生错误', { error });
+        logger.error('测试未保存连接时发生错误', connectionFailureContext(error, 'test-unsaved'));
         // SshService 会抛出包含具体原因的 Error
         res.status(500).json({ success: false, message: error.message || '测试连接时发生内部服务器错误。' });
     }
