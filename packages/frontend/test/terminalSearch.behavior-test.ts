@@ -123,6 +123,7 @@ const cancelledResult = await searchTerminalBuffer({
   caseSensitive: true,
   signal: { get aborted() { return cancelled; } },
   chunkLines: 2,
+  onProgress: () => assert.equal(cancelled, false, "cancelled searches must not publish progress"),
   yieldToHost: async () => { cancelled = true; },
 });
 assert.ok(cancelledResult.count < 1000, 'a newer search should cancel the previous scan');
@@ -201,4 +202,28 @@ const trailingSpace = await searchTerminalBuffer({
 });
 assert.equal(trailingSpace.count, 0);
 
+let translatedRows = 0;
+const indexedOptions = {
+  getLine: () => ({ translateToString: () => { translatedRows++; return 'ERROR'; } }),
+  cols: 80, lineCount: 10_000, term: 'ERROR', caseSensitive: true, yieldToHost: async () => {},
+};
+const firstIndexedPage = await searchTerminalBuffer(indexedOptions);
+translatedRows = 0;
+const secondIndexedPage = await searchTerminalBuffer({ ...indexedOptions, positionOffset: 2000, pageIndex: firstIndexedPage.pageIndex });
+assert.equal(secondIndexedPage.positions[0].row, 2000);
+assert.equal(secondIndexedPage.count, 10_000);
+assert.ok(translatedRows <= 2001, String(translatedRows));
+
+const splitRows = ['ab', 'aba', 'bab'];
+const wrappedPages = {
+  getLine: (row: number) => row < splitRows.length ? {
+    translateToString: () => splitRows[row], isWrapped: row > 0,
+  } : undefined,
+  lineCount: 3, cols: 3, term: 'ab', caseSensitive: true, positionLimit: 2,
+};
+const initial = await searchTerminalBuffer(wrappedPages);
+const resumed = await searchTerminalBuffer({ ...wrappedPages, positionOffset: 2, pageIndex: initial.pageIndex });
+const baseline = await searchTerminalBuffer({ ...wrappedPages, positionLimit: 10 });
+assert.deepEqual([...initial.positions, ...resumed.positions], baseline.positions);
 console.log('terminal search behavior ok');
+await (await import('./terminalSearchBuffer.behavior-test')).checkLiveSearchBuffer();

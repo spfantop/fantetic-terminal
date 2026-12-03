@@ -42,10 +42,21 @@ export type TerminalSearchLine = {
   getCell?: (index: number) => { getCode?: () => number; getChars?: () => string; getWidth?: () => number } | undefined;
 };
 
+type SearchPageIndex = {
+  count: number;
+  term: string;
+  caseSensitive: boolean;
+  cols: number;
+  lineCount: number;
+  positionLimit: number;
+  starts: Array<{ row: number; offset: number }>;
+};
+
 export type TerminalBufferSearchResult = {
   count: number;
   positions: Array<{ row: number; col: number; length: number }>;
   truncated: boolean;
+  pageIndex?: SearchPageIndex;
 };
 
 type TerminalBufferSearchOptions = {
@@ -57,6 +68,7 @@ type TerminalBufferSearchOptions = {
   chunkLines?: number;
   positionLimit?: number;
   positionOffset?: number;
+  pageIndex?: SearchPageIndex;
   cols?: number;
   yieldToHost?: () => Promise<void>;
   onProgress?: (count: number) => void;
@@ -67,16 +79,22 @@ const defaultYieldToHost = () => new Promise<void>(resolve => setTimeout(resolve
 export async function searchTerminalBuffer({
   getLine, lineCount, term, caseSensitive, signal, cols = 0,
   chunkLines = TERMINAL_SEARCH_CHUNK_LINES, positionLimit = TERMINAL_SEARCH_POSITION_LIMIT,
-  positionOffset = 0, yieldToHost = defaultYieldToHost, onProgress,
+  positionOffset = 0, pageIndex, yieldToHost = defaultYieldToHost, onProgress,
 }: TerminalBufferSearchOptions): Promise<TerminalBufferSearchResult> {
   const positions: TerminalBufferSearchResult['positions'] = [];
   if (!term) return { count: 0, positions, truncated: false };
   const matcher = new RegExp(term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), caseSensitive ? 'gu' : 'giu');
-  let count = 0;
+  const cached = pageIndex && pageIndex.term === term && pageIndex.caseSensitive === caseSensitive
+    && pageIndex.cols === cols && pageIndex.lineCount === lineCount && pageIndex.positionLimit === positionLimit
+    ? pageIndex : undefined;
+  const page = Math.floor(positionOffset / positionLimit);
+  const checkpoint = cached?.starts[page];
+  const startsByPage = [{ row: 0, offset: 0 }];
+  let count = checkpoint ? page * positionLimit : 0;
   let tail = '';
   let tailStarts: number[] = [];
   let tailEnds: number[] = [];
-  for (let row = 0; row < lineCount; row++) {
+  for (let row = checkpoint?.row ?? 0; row < lineCount; row++) {
     if (signal?.aborted) break;
     const line = getLine(row);
     if (!line?.isWrapped) {
@@ -89,7 +107,8 @@ export async function searchTerminalBuffer({
     if (next?.isWrapped && line?.length && next.getCell?.(0)?.getWidth?.() === 2
       && line.getCell?.(line.length - 1)?.getCode?.() === 0) text = text.slice(0, -1);
     const combined = tail + text;
-    matcher.lastIndex = 0;
+    const resumeOffset = row === checkpoint?.row ? checkpoint.offset : 0;
+    matcher.lastIndex = resumeOffset;
     const needsCoordinates = positions.length < positionLimit && (
       !!next?.isWrapped || matcher.test(combined)
     );
@@ -107,8 +126,8 @@ export async function searchTerminalBuffer({
       }
       column += width;
     }
-    matcher.lastIndex = 0;
-    let consumed = 0;
+    matcher.lastIndex = resumeOffset;
+    let consumed = resumeOffset;
     let match: RegExpExecArray | null;
     while ((match = matcher.exec(combined))) {
       if (count >= positionOffset && positions.length < positionLimit) {
@@ -118,6 +137,13 @@ export async function searchTerminalBuffer({
       }
       count++;
       consumed = matcher.lastIndex;
+      if (cached && checkpoint && (positions.length === positionLimit || count === cached.count)) {
+        return { count: cached.count, positions, truncated: cached.count > positions.length, pageIndex: cached };
+      }
+      if (!cached && positionLimit > 0 && count % positionLimit === 0) {
+        // A non-overlapping match ended here, so no wrapped prefix needs to be stored.
+        startsByPage.push({ row, offset: consumed - tail.length });
+      }
     }
     // Only the unmatched suffix can continue on the next soft-wrapped row.
     const keepFrom = Math.max(consumed, combined.length - term.length + 1);
@@ -129,8 +155,14 @@ export async function searchTerminalBuffer({
       await yieldToHost();
     }
   }
-  onProgress?.(count);
-  return { count, positions, truncated: count > positions.length };
+  const total = cached?.count ?? count;
+  if (!signal?.aborted) onProgress?.(total);
+  return {
+    count: total, positions, truncated: total > positions.length,
+    pageIndex: signal?.aborted ? undefined : cached ?? {
+      term, caseSensitive, cols, lineCount, positionLimit, count, starts: startsByPage,
+    },
+  };
 }
 
 type TimeoutHandle = ReturnType<typeof setTimeout>;

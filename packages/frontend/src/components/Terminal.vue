@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, onMounted, onBeforeUnmount, watch, nextTick, watchEffect } from 'vue';
 import { useI18n } from 'vue-i18n';
+import { captureSearchBuffer, terminalRangeMatches } from '../utils/terminalSearchBuffer';
 import { Terminal, IDisposable } from '@xterm/xterm';
 import { useDeviceDetection } from '../composables/useDeviceDetection';
 import { useAppearanceStore } from '../stores/appearance.store';
@@ -343,6 +344,8 @@ const proposeDimensionsFromCachedMetrics = (pixelSize: TerminalPixelSize, forceR
 };
 
 const scheduleTerminalSearchRefresh = () => {
+  releaseSearchBuffer();
+  terminalSearchPositionTerm = '';
   terminalSearchGeneration += 1;
   terminalSearchAbortController?.abort();
   terminalSearchAbortController = null;
@@ -624,7 +627,16 @@ const decorateTerminalSearchPosition = (position: TerminalBufferSearchResult['po
   }
 };
 
+let searchBuffer: ReturnType<typeof captureSearchBuffer> | undefined;
+let searchIndex: TerminalBufferSearchResult['pageIndex'];
+function releaseSearchBuffer() {
+  searchBuffer?.dispose();
+  searchBuffer = undefined;
+  searchIndex = undefined;
+}
+
 const resetTerminalSearchResults = () => {
+  releaseSearchBuffer();
   terminalSearchAbortController?.abort();
   terminalSearchAbortController = null;
   clearTerminalSearchActiveDecoration();
@@ -640,7 +652,15 @@ const resetTerminalSearchResults = () => {
 
 const selectTerminalSearchPosition = (position: TerminalBufferSearchResult['positions'][number]) => {
   if (!terminal) return false;
-  terminal.select(position.col, position.row, position.length);
+  const row = searchBuffer?.liveRow(position.row) ?? position.row;
+  if (row < 0 || (searchBuffer && !searchBuffer.valid())) { resetTerminalSearchResults(); return false; }
+  position = { ...position, row };
+  if (!terminalRangeMatches(terminal, row, position.col, position.length, terminalSearchTerm.value, terminalSearchCaseSensitive.value)) {
+    terminal.clearSelection();
+    resetTerminalSearchResults();
+    return false;
+  }
+  terminal.select(position.col, row, position.length);
   const searchScrollMargin = Math.min(3, Math.max(1, terminal.rows - 1));
   terminal.scrollToLine(Math.max(0, position.row - searchScrollMargin));
   decorateTerminalSearchPosition(position);
@@ -668,16 +688,18 @@ const runLargeTerminalSearch = async (term: string, direction: 'next' | 'previou
   terminalSearchAbortController = controller;
   terminalSearchRunning.value = true;
   const pageOffset = Math.floor(target / TERMINAL_SEARCH_POSITION_LIMIT) * TERMINAL_SEARCH_POSITION_LIMIT;
+  const snapshot = searchBuffer ??= captureSearchBuffer(terminal);
   const result = await searchTerminalBuffer({
-    getLine: row => terminal?.buffer.active.getLine(row),
+    getLine: snapshot.getLine,
+    pageIndex: searchIndex,
     positionOffset: pageOffset,
-    cols: terminal.cols,
-    lineCount: terminal.buffer.active.length,
+    cols: snapshot.cols,
+    lineCount: snapshot.lineCount,
     term,
     caseSensitive: terminalSearchCaseSensitive.value,
     signal: controller.signal,
     onProgress: count => {
-      if (generation === terminalSearchGeneration) terminalSearchResultCount.value = count;
+      if (!controller.signal.aborted && generation === terminalSearchGeneration) terminalSearchResultCount.value = count;
     },
   });
   if (generation !== terminalSearchGeneration || controller.signal.aborted || !terminal) return false;
@@ -685,6 +707,7 @@ const runLargeTerminalSearch = async (term: string, direction: 'next' | 'previou
   terminalSearchAbortController = null;
   terminalSearchRunning.value = false;
   searchPageOffset = 0;
+  searchIndex = result.pageIndex;
   terminalSearchPositions = result.positions;
   terminalSearchPositionTerm = term;
   terminalSearchResultCount.value = result.count;
@@ -712,15 +735,17 @@ const updateTerminalSearchCount = async (term: string, generation: number) => {
   const controller = new AbortController();
   terminalSearchAbortController = controller;
   terminalSearchRunning.value = true;
+  const snapshot = searchBuffer ??= captureSearchBuffer(terminal);
   const result = await searchTerminalBuffer({
-    getLine: row => terminal?.buffer.active.getLine(row),
-    cols: terminal.cols,
-    lineCount: terminal.buffer.active.length,
+    getLine: snapshot.getLine,
+    pageIndex: searchIndex,
+    cols: snapshot.cols,
+    lineCount: snapshot.lineCount,
     term,
     caseSensitive: terminalSearchCaseSensitive.value,
     signal: controller.signal,
     onProgress: count => {
-      if (generation === terminalSearchGeneration) terminalSearchResultCount.value = count;
+      if (!controller.signal.aborted && generation === terminalSearchGeneration) terminalSearchResultCount.value = count;
     },
   });
   if (generation !== terminalSearchGeneration || controller.signal.aborted || !terminal) return;
@@ -730,6 +755,7 @@ const updateTerminalSearchCount = async (term: string, generation: number) => {
   terminalSearchResultCountLimited.value = false;
   terminalSearchResultCountExact.value = true;
   searchPageOffset = 0;
+  searchIndex = result.pageIndex;
   terminalSearchPositions = result.positions;
   terminalSearchPositionTerm = term;
   terminalSearchPositionIndex = resolveTerminalSearchPositionIndex(result.positions);
@@ -748,6 +774,12 @@ const runTerminalSearch = async (term: string, direction: 'next' | 'previous'): 
     cols: terminal.cols,
   });
   const generation = ++terminalSearchGeneration;
+  const previousIndex = searchBuffer?.changed() && terminalSearchPositionTerm === term
+    ? terminalSearchResultIndex.value : -1;
+  if (terminalSearchPositionTerm !== term || searchBuffer?.changed()) {
+    releaseSearchBuffer();
+    terminalSearchPositions = [];
+  }
   if (terminalSearchPositionTerm === term && terminalSearchPositions.length > 0 && !terminalSearchRunning.value) {
     const total = terminalSearchResultCount.value;
     const target = (searchPageOffset + terminalSearchPositionIndex + (direction === 'next' ? 1 : -1) + total) % total;
@@ -759,7 +791,9 @@ const runTerminalSearch = async (term: string, direction: 'next' | 'previous'): 
     return selectTerminalSearchPosition(terminalSearchPositions[terminalSearchPositionIndex]);
   }
   if (!decorateMatches) {
-    return runLargeTerminalSearch(term, direction, generation);
+    const target = previousIndex >= 0 && terminalSearchResultCount.value > 0
+      ? (previousIndex + (direction === 'next' ? 1 : -1) + terminalSearchResultCount.value) % terminalSearchResultCount.value : 0;
+    return runLargeTerminalSearch(term, previousIndex >= 0 ? 'next' : direction, generation, target);
   }
   clearTerminalSearchActiveDecoration();
   if (lastTerminalSearchDecorated !== null && lastTerminalSearchDecorated !== decorateMatches) {
@@ -1423,6 +1457,7 @@ onMounted(() => {
 
 // 组件卸载前清理资源
 onBeforeUnmount(() => {
+  releaseSearchBuffer();
   terminalSearchScheduler.cancel();
   searchResultDisposable?.dispose();
   searchResultDisposable = null;

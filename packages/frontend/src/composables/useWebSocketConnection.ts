@@ -644,27 +644,48 @@ export function createWebSocketConnectionManager(
         pendingSshInputCharCount = 0;
     };
 
-    const schedulePendingSshInputFlush = (targetSessionId: string, delay = SSH_INPUT_FLUSH_DELAY) => {
+    const schedulePendingSshInputFlush = (delay = SSH_INPUT_FLUSH_DELAY) => {
         if (sshInputFlushTimer !== null) return;
         sshInputFlushTimer = setTimeout(() => {
             sshInputFlushTimer = null;
-            flushPendingSshInput(targetSessionId);
+            flushPendingSshInput();
         }, delay);
     };
 
-    function flushPendingSshInput(targetSessionId: string) {
+    function flushPendingSshInput() {
+        const targetSessionId = pendingSshInputSessionId;
         const currentWs = ws.value;
         if (!currentWs || currentWs.readyState !== WebSocket.OPEN) {
             clearPendingSshInput();
             return;
         }
 
-        if (currentWs.bufferedAmount > SSH_INPUT_BUFFERED_AMOUNT_LIMIT) {
-            schedulePendingSshInputFlush(targetSessionId, SSH_INPUT_BACKPRESSURE_FLUSH_DELAY);
-            return;
+        // Share the event loop with rendering and other terminal sessions during large pastes.
+        const deadline = performance.now() + SSH_INPUT_FLUSH_DELAY;
+        let frames = 0;
+        while (pendingSshInputBuffer.length) {
+            if (currentWs.bufferedAmount >= SSH_INPUT_BUFFERED_AMOUNT_LIMIT) {
+                schedulePendingSshInputFlush(SSH_INPUT_BACKPRESSURE_FLUSH_DELAY);
+                return;
+            }
+            const data = takePendingSshInputFrame();
+            try {
+                sendSshInputFrame(currentWs, targetSessionId, data);
+                connectionDiagnostics.value.sentSshInputFrames += 1;
+            } catch (error) {
+                connectionDiagnostics.value.sendFailureCount += 1;
+                if (!pendingSshInputCharCount) notifyInputRejected();
+                clearPendingSshInput();
+                console.error(`[WebSocket ${instanceSessionId}] 刷新 SSH 输入队列失败:`, error, { sessionId: targetSessionId, length: data.length });
+                return;
+            }
+            if (++frames >= 8 || performance.now() >= deadline) break;
         }
+        if (pendingSshInputCharCount) schedulePendingSshInputFlush();
+        else pendingSshInputSessionId = '';
+    }
 
-        if (pendingSshInputBuffer.length === 0) return;
+    function takePendingSshInputFrame(): string {
         let data = '';
         let consumed = 0;
         while (consumed < pendingSshInputBuffer.length && data.length < SSH_INPUT_FRAME_CHARS) {
@@ -683,23 +704,14 @@ export function createWebSocketConnectionManager(
         pendingSshInputBuffer.splice(0, consumed);
         pendingSshInputCharCount -= data.length;
 
-        try {
-            connectionDiagnostics.value.sentSshInputFrames += 1;
-            sendSshInputFrame(currentWs, targetSessionId, data);
-        } catch (error) {
-            connectionDiagnostics.value.sendFailureCount += 1;
-            if (!pendingSshInputCharCount) notifyInputRejected();
-            clearPendingSshInput();
-            console.error(`[WebSocket ${instanceSessionId}] 刷新 SSH 输入队列失败:`, error, { sessionId: targetSessionId, length: data.length });
-        }
-        if (pendingSshInputCharCount) schedulePendingSshInputFlush(targetSessionId);
-        else pendingSshInputSessionId = '';
+        return data;
     }
 
     const enqueuePendingSshInput = (targetSessionId: string, data: string) => {
         if (pendingSshInputSessionId && pendingSshInputSessionId !== targetSessionId) {
-            flushPendingSshInput(pendingSshInputSessionId);
-            if (pendingSshInputBuffer.length > 0) clearPendingSshInput();
+            flushPendingSshInput();
+            // Retire the old session’s timer even when its queue drained synchronously.
+            clearPendingSshInput();
         }
 
         if (pendingSshInputCharCount + data.length > SSH_INPUT_PENDING_CHAR_LIMIT) {
@@ -710,7 +722,7 @@ export function createWebSocketConnectionManager(
         pendingSshInputBuffer.push(data);
         connectionDiagnostics.value.queuedSshInputFrames += 1;
         pendingSshInputCharCount += data.length;
-        schedulePendingSshInputFlush(targetSessionId);
+        schedulePendingSshInputFlush();
     };
 
     const serializeMessage = (message: WebSocketMessage) => {
