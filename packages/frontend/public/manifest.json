@@ -23,9 +23,9 @@
     }
   ],
   "start_url": "/",
-  "display": "standalone",
+  "display": "fullscreen",
   "background_color": "#333333",
-  "theme_color": "#9370DB",
+  "theme_color": "#101010",
   "scope": "/",
   "orientation": "portrait-primary"
 }
