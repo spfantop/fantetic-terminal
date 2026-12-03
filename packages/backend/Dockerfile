@@ -1,4 +1,4 @@
-FROM node:20 AS builder
+FROM node:22 AS builder
 
 WORKDIR /app
 
@@ -24,7 +24,7 @@ COPY packages/contracts/index.d.ts ./packages/contracts/
 RUN npm run build --workspace=@fantetic-terminal/backend
 
 
-FROM node:20-bookworm-slim
+FROM node:22-bookworm-slim
 
 WORKDIR /app
 

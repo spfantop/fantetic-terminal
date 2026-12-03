@@ -96,7 +96,7 @@ assert.match(dockerPublishGuide, /DOCKERHUB_TOKEN/);
 assert.doesNotMatch(frontendDockerfile, /COPY\s+\.env\s/);
 assert.match(
   frontendDockerfile,
-  /^FROM --platform=\$BUILDPLATFORM node:20 AS builder$/m,
+  /^FROM --platform=\$BUILDPLATFORM node:22 AS builder$/m,
   'Architecture-neutral frontend assets must build natively instead of through ARM64 QEMU',
 );
 assert.match(frontendDockerfile, /RUN npm ci/);
@@ -112,7 +112,7 @@ assert.match(backendDockerfile, /COPY packages\/contracts\/index\.d\.ts \.\/pack
 assert.match(backendDockerfile, /COPY build-tools\/apply-patches\.js \.\/build-tools\//);
 assert.match(backendDockerfile, /COPY packages\/remote-gateway\/patches \.\/packages\/remote-gateway\/patches/);
 assert.match(backendDockerfile, /COPY --from=builder \/app\/packages\/backend\/dist \.\/packages\/backend\/dist/);
-assert.match(backendDockerfile, /^FROM node:20-bookworm-slim$/m);
+assert.match(backendDockerfile, /^FROM node:22-bookworm-slim$/m);
 assert.match(
   backendDockerfile,
   /RUN apt-get update(?:(?!\r?\nRUN )[\s\S])*apt-get upgrade -y(?:(?!\r?\nRUN )[\s\S])*apt-get install -y --no-install-recommends util-linux python3 make g\+\+(?:(?!\r?\nRUN )[\s\S])*npm ci --omit=dev --workspace=@fantetic-terminal\/backend(?:(?!\r?\nRUN )[\s\S])*npm cache clean --force(?:(?!\r?\nRUN )[\s\S])*apt-get purge -y --auto-remove python3 make g\+\+/,
@@ -132,8 +132,8 @@ assert.match(backendDockerfile, /HEALTHCHECK --interval=30s --timeout=5s --start
 assert.match(frontendDockerfile, /HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3/);
 assert.match(gatewayDockerfile, /COPY package\.json package-lock\.json/);
 assert.match(gatewayDockerfile, /RUN npm ci/);
-assert.match(gatewayDockerfile, /FROM node:20 AS production-dependencies/);
-assert.match(gatewayDockerfile, /FROM node:20-alpine AS node-runtime/);
+assert.match(gatewayDockerfile, /FROM node:22 AS production-dependencies/);
+assert.match(gatewayDockerfile, /FROM node:22-alpine AS node-runtime/);
 assert.match(gatewayDockerfile, /RUN npm ci --omit=dev --workspace=@fantetic-terminal\/remote-gateway/);
 assert.match(gatewayDockerfile, /COPY --from=production-dependencies \/app\/node_modules \.\/node_modules/);
 assert.match(gatewayDockerfile, /COPY --from=production-dependencies \/app\/packages\/remote-gateway\/node_modules \.\/node_modules/);

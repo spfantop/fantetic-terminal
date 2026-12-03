@@ -4,8 +4,8 @@
    "private": true,
    "main": "dist/index.js",
    "scripts": {
-      "test:docker-actions": "esbuild src/test/dockerActions.behavior-test.js --bundle --platform=node --format=cjs --packages=external --outfile=node_modules/.cache/dockerActions.cjs && node node_modules/.cache/dockerActions.cjs",
-      "test:docker-polling": "esbuild src/test/dockerPolling.behavior-test.js --bundle --platform=node --format=cjs --packages=external --outfile=node_modules/.cache/dockerPolling.cjs && node node_modules/.cache/dockerPolling.cjs",
+      "test:docker-actions": "node -r ts-node/register/transpile-only src/test/dockerActions.behavior-test.js",
+      "test:docker-polling": "node -r ts-node/register/transpile-only src/test/dockerPolling.behavior-test.js",
       "test:ssh-input-backpressure": "node -r ts-node/register/transpile-only src/test/sshInputBackpressure.behavior-test.js",
       "test:openssh-handler": "esbuild src/test/openSshHandler.behavior-test.ts --bundle --platform=node --format=cjs --packages=external --outfile=node_modules/.cache/openSshHandler.cjs && node -e \"require('node:fs').cpSync('src/locales','node_modules/.cache/locales',{recursive:true})\" && node node_modules/.cache/openSshHandler.cjs",
       "test:openssh-pty": "esbuild src/test/openSshPty.behavior-test.ts --bundle --platform=node --format=cjs --packages=external --outfile=../../.vite-codex-cache/openSshPty-test.cjs && node ../../.vite-codex-cache/openSshPty-test.cjs",

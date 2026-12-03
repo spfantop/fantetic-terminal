@@ -1,8 +1,11 @@
 {
   "name": "fantetic-electron-app",
-  "version": "2.1.25",
+  "version": "2.1.26",
   "description": "Electron application for Fantetic Terminal",
   "main": "main.js",
+  "overrides": {
+    "tar@7": "8.0.2"
+  },
   "scripts": {
     "start": "electron .",
     "dev": "electron . --dev",

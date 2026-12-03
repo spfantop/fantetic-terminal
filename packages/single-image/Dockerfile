@@ -1,4 +1,4 @@
-FROM node:20 AS workspace-deps
+FROM node:22 AS workspace-deps
 
 WORKDIR /app
 
@@ -37,7 +37,7 @@ RUN npm run build --workspace=@fantetic-terminal/remote-gateway
 # coupled to Alpine's musl libraries.
 FROM guacamole/guacd:1.6.0@sha256:8974eaa9ba32f713daf311e7cc8cd7e4cdfba1edea39eed75524e78ef4b08f4f AS guacd-runtime
 
-FROM node:20-bookworm-slim
+FROM node:22-bookworm-slim
 
 WORKDIR /app
 

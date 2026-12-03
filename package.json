@@ -1,8 +1,13 @@
 {
   "name": "fantetic-terminal",
-  "version": "2.1.25",
+  "version": "2.1.26",
   "main": "index.js",
   "private": true,
+  "overrides": {
+    "@fantetic-terminal/backend": {
+      "tar": "8.0.2"
+    }
+  },
   "workspaces": [
     "packages/*"
   ],

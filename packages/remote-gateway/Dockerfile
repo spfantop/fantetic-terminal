@@ -1,4 +1,4 @@
-FROM node:20 AS builder
+FROM node:22 AS builder
 
 WORKDIR /app
 
@@ -17,7 +17,7 @@ COPY packages/remote-gateway/guacamole-lite.d.ts ./packages/remote-gateway/guaca
 
 RUN npm run build --workspace=@fantetic-terminal/remote-gateway
 
-FROM node:20 AS production-dependencies
+FROM node:22 AS production-dependencies
 
 WORKDIR /app
 
@@ -33,7 +33,7 @@ RUN npm ci --omit=dev --workspace=@fantetic-terminal/remote-gateway \
 
 # This stage is intentionally command-free. It supplies the musl-compatible
 # Node 20 runtime without executing it through ARM64 QEMU during the build.
-FROM node:20-alpine AS node-runtime
+FROM node:22-alpine AS node-runtime
 
 FROM guacamole/guacd:1.6.0@sha256:8974eaa9ba32f713daf311e7cc8cd7e4cdfba1edea39eed75524e78ef4b08f4f
 
