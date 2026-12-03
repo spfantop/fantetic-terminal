@@ -173,6 +173,11 @@ jobs:
         run: |
           (
             cd release-assets
+            # GitHub normalizes spaces in asset names. Hash the names users will download.
+            for file in *' '*; do
+              [[ -f "$file" ]] || continue
+              mv -- "$file" "${file// /.}"
+            done
             find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum
           ) > release-assets/SHA256SUMS.txt
 
@@ -182,16 +187,17 @@ jobs:
         run: sha256sum --check SHA256SUMS.txt
 
       - name: Create release and upload Assets
-        uses: softprops/action-gh-release@c12583777ecdfd3be55c69cf75464299dc01057e # v3
-        with:
-          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || inputs.release_tag }}
-          target_commitish: ${{ github.sha }}
-          generate_release_notes: true
-          fail_on_unmatched_files: true
-          files: |
-            release-assets/*.exe
-            release-assets/*.zip
-            release-assets/*.AppImage
-            release-assets/*.deb
-            release-assets/*.dmg
-            release-assets/SHA256SUMS.txt
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          # The Docker publisher can create this release while desktop packages are building.
+          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" --verify-tag --generate-notes || gh release view "$RELEASE_TAG" >/dev/null
+          fi
+          shopt -s failglob
+          gh release upload "$RELEASE_TAG" --clobber release-assets/*.exe release-assets/*.zip \
+            release-assets/*.AppImage release-assets/*.deb release-assets/*.dmg release-assets/SHA256SUMS.txt

@@ -2,7 +2,8 @@ FROM node:22 AS workspace-deps
 
 WORKDIR /app
 
-COPY package.json package-lock.json ./
+COPY package.json package-lock.json .npmrc ./
+COPY build-tools/native-tar ./build-tools/native-tar
 COPY packages/backend/package.json ./packages/backend/
 COPY packages/contracts/package.json ./packages/contracts/
 COPY packages/frontend/package.json ./packages/frontend/
@@ -51,7 +52,8 @@ ENV NODE_ENV=production \
     GUACD_HOST=127.0.0.1 \
     GUACD_PORT=4822
 
-COPY package.json package-lock.json ./
+COPY package.json package-lock.json .npmrc ./
+COPY build-tools/native-tar ./build-tools/native-tar
 COPY packages/backend/package.json ./packages/backend/
 COPY packages/contracts/package.json ./packages/contracts/
 COPY packages/frontend/package.json ./packages/frontend/

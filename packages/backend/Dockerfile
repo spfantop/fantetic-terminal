@@ -4,7 +4,8 @@ WORKDIR /app
 
 
 # Copy root package files including the lock file
-COPY package.json package-lock.json ./
+COPY package.json package-lock.json .npmrc ./
+COPY build-tools/native-tar ./build-tools/native-tar
 
 # Copy workspace package.json files to ensure npm ci works correctly in monorepo
 COPY packages/backend/package.json ./packages/backend/
@@ -33,7 +34,8 @@ COPY --from=builder /app/packages/backend/dist ./packages/backend/dist
 COPY --from=builder /app/packages/backend/src/locales ./packages/backend/dist/locales
 COPY --from=builder /app/packages/backend/html-presets ./packages/backend/html-presets
 
-COPY package.json package-lock.json ./
+COPY package.json package-lock.json .npmrc ./
+COPY build-tools/native-tar ./build-tools/native-tar
 COPY packages/backend/package.json ./packages/backend/
 COPY packages/contracts/package.json ./packages/contracts/
 COPY packages/frontend/package.json ./packages/frontend/

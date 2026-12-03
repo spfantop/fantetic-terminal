@@ -1,0 +1,8 @@
+{
+  "name": "@fantetic-terminal/native-tar",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": {
+    "upstream-tar": "npm:tar@8.0.2"
+  }
+}

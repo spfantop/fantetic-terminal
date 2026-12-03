@@ -5,7 +5,7 @@
   "private": true,
   "overrides": {
     "@fantetic-terminal/backend": {
-      "tar": "8.0.2"
+      "tar": "$tar"
     }
   },
   "workspaces": [
@@ -15,7 +15,7 @@
     "doc": "docs"
   },
   "scripts": {
-    "test": "node build-tools/test/dependency-ownership.behavior-test.js && node build-tools/test/workspace-test-suite.behavior-test.js && node build-tools/workspace-test-suite.js",
+    "test": "node build-tools/test/native-tar.behavior-test.js && node build-tools/test/dependency-ownership.behavior-test.js && node build-tools/test/workspace-test-suite.behavior-test.js && node build-tools/workspace-test-suite.js",
     "typecheck": "npm run typecheck --workspace=@fantetic-terminal/backend && npm run typecheck --workspace=@fantetic-terminal/contracts && npm run typecheck --workspace=@fantetic-terminal/frontend && npm run typecheck --workspace=@fantetic-terminal/remote-gateway",
     "build:frontend": "npm --workspace @fantetic-terminal/frontend run build",
     "build:backend": "npm --workspace @fantetic-terminal/backend run build",
@@ -37,6 +37,7 @@
   "homepage": "https://github.com/spfantop/fantetic-terminal#readme",
   "description": "",
   "devDependencies": {
+    "tar": "file:build-tools/native-tar",
     "cross-env": "^7.0.3",
     "esbuild": "^0.25.0"
   }

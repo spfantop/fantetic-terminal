@@ -4,7 +4,7 @@
   "description": "Electron application for Fantetic Terminal",
   "main": "main.js",
   "overrides": {
-    "tar@7": "8.0.2"
+    "tar": "$tar"
   },
   "scripts": {
     "start": "electron .",
@@ -28,6 +28,7 @@
   "homepage": "https://github.com/spfantop/fantetic-terminal",
   "license": "GPL-3.0-only",
   "devDependencies": {
+    "tar": "file:../build-tools/native-tar",
     "electron": "^44.1.1",
     "electron-builder": "^26.15.3"
   },
