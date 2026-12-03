@@ -233,6 +233,20 @@ assert.equal((await anchorScan(2000, 'previous')).anchorIndex, 1999);
 assert.equal((await anchorScan(9999, 'next')).anchorIndex, 0);
 assert.equal((await anchorScan(0, 'previous')).anchorIndex, 9999);
 const logs = ['ERROR A', 'ERROR B'];
+for (const [direction, row, expected] of [
+  ['previous', 5, 3], ['previous', 0, 4], ['next', 5, 1],
+] as const) {
+  let selected = -1;
+  await searchTerminalBuffer({
+    ...indexedOptions, lineCount: 6, positionLimit: 2, anchor: { row, col: 0, direction },
+    onCandidate(position, index) {
+      if (position.row !== expected) return false;
+      selected = index;
+      return true;
+    },
+  });
+  assert.equal(selected, expected, `skip stale candidates during ${direction} from row ${row}`);
+}
 const latest = {
   cols: 80, term: 'ERROR', caseSensitive: true,
   getLine: (row: number) => row < logs.length ? { translateToString: () => logs[row] } : undefined,

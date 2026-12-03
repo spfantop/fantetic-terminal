@@ -101,6 +101,7 @@ export async function searchTerminalBuffer({
   let candidateAccepted = false;
   type Candidate = { position: TerminalBufferSearchResult['positions'][number]; index: number };
   let beforeAnchor: Candidate | undefined;
+  let triedBeforeAnchor = false;
   let wrapCandidate: Candidate | undefined;
   let tail = '';
   let tailStarts: number[] = [];
@@ -154,7 +155,10 @@ export async function searchTerminalBuffer({
           if (anchor?.direction === 'previous') {
             wrapCandidate = { position, index: count };
             if (order < 0) beforeAnchor = wrapCandidate;
-            else if (beforeAnchor) candidateAccepted = onCandidate(beforeAnchor.position, beforeAnchor.index);
+            else if (beforeAnchor && !triedBeforeAnchor) {
+              triedBeforeAnchor = true;
+              candidateAccepted = onCandidate(beforeAnchor.position, beforeAnchor.index);
+            }
           } else if (anchor) {
             wrapCandidate ??= { position, index: count };
             if (order > 0) candidateAccepted = onCandidate(position, count);
@@ -191,7 +195,28 @@ export async function searchTerminalBuffer({
   }
   const fallback = beforeAnchor ?? wrapCandidate;
   if (!signal?.aborted && onCandidate && !candidateAccepted && fallback) {
-    onCandidate(fallback.position, fallback.index);
+    if (!(beforeAnchor && triedBeforeAnchor)) candidateAccepted = onCandidate(fallback.position, fallback.index);
+    // A live terminal can overwrite a candidate during a yield. Recover in navigation
+    // order using the scan's checkpoints, keeping at most one extra page in memory.
+    if (!candidateAccepted && anchor && positionLimit > 0) {
+      const index = { term, caseSensitive, cols, lineCount, positionLimit, count, starts: startsByPage };
+      const step = anchor.direction === 'previous' ? -1 : 1;
+      let loadedOffset = -1;
+      let loadedPositions = positions;
+      for (let distance = 1; distance < count && !signal?.aborted; distance++) {
+        const target = (fallback.index + step * distance + count) % count;
+        const offset = Math.floor(target / positionLimit) * positionLimit;
+        if (loadedOffset !== offset) {
+          loadedPositions = offset === positionOffset ? positions : (await searchTerminalBuffer({
+            getLine, lineCount, term, caseSensitive, signal, cols, chunkLines, positionLimit,
+            positionOffset: offset, pageIndex: index, yieldToHost,
+          })).positions;
+          loadedOffset = offset;
+        }
+        const position = loadedPositions[target - offset];
+        if (!signal?.aborted && position && onCandidate(position, target)) break;
+      }
+    }
   }
   const total = cached?.count ?? count;
   if (!signal?.aborted) onProgress?.(total);

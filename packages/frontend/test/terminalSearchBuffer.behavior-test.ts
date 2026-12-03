@@ -55,6 +55,29 @@ export async function checkLiveSearchBuffer() {
     });
     assert.deepEqual(selected, [1], 'select the next live match while output continues');
     live.dispose();
+
+    await write('\x1bcERROR A\r\nERROR B');
+    const reverse = captureSearchBuffer(term);
+    let reverseRow = -1;
+    let scannedRows = 0;
+    await searchTerminalBuffer({
+      ...reverse, term: 'ERROR', caseSensitive: true, chunkLines: 1,
+      anchor: { direction: 'previous', row: 2, col: 0 },
+      onCandidate(position, index) {
+        const row = reverse.liveRow(position.row);
+        if (!terminalRangeMatches(term, row, position.col, position.length, 'ERROR', true)) return false;
+        assert.equal(index, 0);
+        reverseRow = row;
+        return true;
+      },
+      yieldToHost: async () => {
+        if (++scannedRows === 2) {
+          await write('\x1b[2;1H\x1b[2K');
+        }
+      },
+    });
+    assert.equal(reverseRow, 0);
+    reverse.dispose();
   } finally {
     term.dispose();
   }

@@ -8,6 +8,7 @@ import {
   SuspendedSessionInfo,
 } from '../types/ssh-suspend.types';
 import { temporaryLogStorageService } from './temporary-log-storage.service';
+import { appendSuspendLogBatch, createSuspendLogBatcher, finishSuspendLogBatcher, flushSuspendLogBatcher } from '../websocket/suspend-log-batcher';
 import { ClientState } from '../websocket/types';
 import { createLogger } from '../logging/logger';
 // clientStates 的直接访问已移除，因为takeOverMarkedSession现在从调用者接收所需信息
@@ -17,6 +18,7 @@ const logger = createLogger('SshSuspendRuntime');
 interface SshSuspendLogStorage {
   ensureLogDirectoryExists(): Promise<void>;
   writeToLog(suspendSessionId: string, data: string): Promise<void>;
+  readLogChunks(suspendSessionId: string): AsyncIterable<string>;
   readLog(suspendSessionId: string): Promise<string>;
   deleteLog(suspendSessionId: string): Promise<void>;
 }
@@ -26,6 +28,7 @@ interface SshSuspendLogStorage {
  */
 export class SshSuspendService extends EventEmitter {
   private suspendedSessions: SuspendedSessionsMap = new Map();
+  private readonly resumingSessions = new Set<string>();
   private readonly logStorageService: SshSuspendLogStorage;
 
   constructor(logStorage: SshSuspendLogStorage = temporaryLogStorageService) {
@@ -122,17 +125,10 @@ export class SshSuspendService extends EventEmitter {
     };
 
     logger.debug('为挂起 SSH 会话安装 channel 监听器', { userId, originalSessionId, suspendSessionId });
-    channel.on('data', (data: Buffer) => {
-      const currentDetails = userSessions.get(suspendSessionId);
-      if (currentDetails?.backendSshStatus === 'hanging') {
-        // console.log(`[SshSuspendService DEBUG] channel.on('data') for suspendSessionId=${suspendSessionId}: Writing to log ${logIdentifier}`);
-        this.logStorageService.writeToLog(logIdentifier, data.toString('utf-8')).catch(err => {
-          console.error(`[SshSuspendService ERROR] channel.on('data') for suspendSessionId=${suspendSessionId}, log=${logIdentifier}: Failed to write to log:`, err);
-        });
-      } else {
-        // console.log(`[SshSuspendService DEBUG] channel.on('data') for suspendSessionId=${suspendSessionId}: Backend status is ${currentDetails?.backendSshStatus}, not writing to log.`);
-      }
-    });
+    createSuspendLogBatcher(logIdentifier, this.logStorageService);
+    channel.on('data', (data: Buffer) => appendSuspendLogBatch(logIdentifier, data));
+    channel.stderr?.removeAllListeners('data');
+    channel.stderr?.on('data', (data: Buffer) => appendSuspendLogBatch(logIdentifier, data, 'stderr'));
 
     const handleSessionTermination = (reasonSuffix: string) => {
       const currentSession = userSessions.get(suspendSessionId);
@@ -144,6 +140,7 @@ export class SshSuspendService extends EventEmitter {
         currentSession.disconnectionTimestamp = new Date().toISOString();
         
         this.removeChannelListeners(channel, sshClient);
+        void finishSuspendLogBatcher(logIdentifier);
         console.log(`[SshSuspendService DEBUG] handleSessionTermination: Listeners removed for suspendSessionId=${suspendSessionId}.`);
 
         this.emit('sessionAutoTerminated', {
@@ -193,6 +190,7 @@ export class SshSuspendService extends EventEmitter {
   }
   
   private removeChannelListeners(channel: Channel, sshClient: Client): void {
+    channel.stderr?.removeAllListeners('data');
     channel.removeAllListeners('data');
     channel.removeAllListeners('close');
     channel.removeAllListeners('error');
@@ -232,61 +230,37 @@ export class SshSuspendService extends EventEmitter {
    * 恢复指定的挂起会话。
    * @param userId 用户ID。
    * @param suspendSessionId 要恢复的挂起会话ID。
-   * @returns Promise<{ sshClient: Client; channel: ClientChannel; logData: string; connectionName: string; originalConnectionId: string; } | null> 恢复成功则返回客户端、通道、日志数据、连接名和原始连接ID，否则返回null。
    */
-  async resumeSession(userId: number, suspendSessionId: string): Promise<{ sshClient: Client; channel: ClientChannel; logData: string; connectionName: string; originalConnectionId: string; } | null> {
-    // console.log(`[SshSuspendService][用户: ${userId}] resumeSession 调用，suspendSessionId: ${suspendSessionId}`);
+  async resumeSession(userId: number, suspendSessionId: string, sendChunk: (text: string, last: boolean) => Promise<void>) {
     const userSessions = this.getUserSessions(userId);
     const session = userSessions.get(suspendSessionId);
+    if (!session || session.backendSshStatus !== 'hanging' || this.resumingSessions.has(suspendSessionId)) return null;
 
-    if (!session) {
-      // console.warn(`[SshSuspendService][用户: ${userId}] resumeSession: 未找到挂起的会话 ${suspendSessionId}。`);
-      return null;
-    }
-    // console.log(`[SshSuspendService][用户: ${userId}] resumeSession: 找到会话 ${suspendSessionId}，状态: ${session.backendSshStatus}`);
-
-    if (session.backendSshStatus !== 'hanging') {
-      // console.warn(`[SshSuspendService][用户: ${userId}] resumeSession: 会话 ${suspendSessionId} 状态不为 'hanging' (当前: ${session.backendSshStatus})，无法恢复。`);
-      return null;
-    }
-
-    // 停止监听旧通道事件
-    this.removeChannelListeners(session.channel, session.sshClient);
-    // console.log(`[SshSuspendService][用户: ${userId}] resumeSession: 已移除会话 ${suspendSessionId} 的旧监听器。`);
-
-    let logData = '';
+    this.resumingSessions.add(suspendSessionId);
+    const { channel, sshClient, tempLogPath } = session;
+    // 回放期间保留挂起监听器和会话所有权，发送失败后可从头重试。
+    channel.pause();
+    channel.stderr.pause();
     try {
-      // 使用 session.tempLogPath (即 logIdentifier, 基于 originalSessionId) 来读取日志
-      logData = await this.logStorageService.readLog(session.tempLogPath);
-      console.log(`[SshSuspendService][用户: ${userId}] resumeSession: 已读取挂起会话 ${suspendSessionId} (日志: ${session.tempLogPath}) 的数据，长度: ${logData.length}`);
-    } catch (error) {
-      // console.error(`[SshSuspendService][用户: ${userId}] resumeSession: 读取挂起会话 ${suspendSessionId} (日志: ${session.tempLogPath}) 失败:`, error);
-      // 根据策略，读取日志失败可能也应该导致恢复失败
-      return null;
+      await finishSuspendLogBatcher(tempLogPath);
+      for await (const text of this.logStorageService.readLogChunks(tempLogPath)) {
+        if (session.backendSshStatus !== 'hanging' || !userSessions.has(suspendSessionId)) return null;
+        await sendChunk(text, false);
+      }
+      await sendChunk('', true);
+      if (userSessions.get(suspendSessionId) !== session || session.backendSshStatus !== 'hanging') return null;
+      this.removeChannelListeners(channel, sshClient);
+      userSessions.delete(suspendSessionId);
+      void this.logStorageService.deleteLog(tempLogPath).catch(error => logger.warn('删除已回放的挂起日志失败', { error }));
+      return { sshClient, channel, connectionName: session.connectionName, originalConnectionId: session.connectionId };
+    } finally {
+      this.resumingSessions.delete(suspendSessionId);
+      if (userSessions.get(suspendSessionId) === session && session.backendSshStatus === 'hanging') {
+        createSuspendLogBatcher(tempLogPath, this.logStorageService);
+        channel.resume();
+        channel.stderr.resume();
+      }
     }
-    
-    // 在从 userSessions 删除会话之前，保存需要返回的会话详细信息
-    const { sshClient, channel, connectionName, connectionId: originalConnectionId } = session;
-
-    userSessions.delete(suspendSessionId);
-    // console.log(`[SshSuspendService][用户: ${userId}] resumeSession: 已从内存中删除挂起会话 ${suspendSessionId} 的记录。`);
-    try {
-      // 删除以 session.tempLogPath (logIdentifier) 命名的日志文件
-      await this.logStorageService.deleteLog(session.tempLogPath);
-      // console.log(`[SshSuspendService][用户: ${userId}] resumeSession: 已删除挂起会话 ${suspendSessionId} 的日志文件 (路径: ${session.tempLogPath})。`);
-    } catch (error) {
-      // console.warn(`[SshSuspendService][用户: ${userId}] resumeSession: 删除挂起会话 ${suspendSessionId} 的日志文件 (路径: ${session.tempLogPath}) 失败:`, error);
-      // 日志删除失败不应阻止恢复流程继续
-    }
-
-    // console.log(`[SshSuspendService][用户: ${userId}] resumeSession: 挂起会话 ${suspendSessionId} 准备返回恢复数据。`);
-    return {
-      sshClient,
-      channel,
-      logData,
-      connectionName,
-      originalConnectionId
-    };
   }
 
   /**
@@ -305,6 +279,7 @@ export class SshSuspendService extends EventEmitter {
       if(session && session.backendSshStatus === 'disconnected_by_backend'){
         const logPathToDelete = session.tempLogPath; // 获取正确的日志路径
         userSessions.delete(suspendSessionId);
+        await finishSuspendLogBatcher(logPathToDelete);
         await this.logStorageService.deleteLog(logPathToDelete);
         console.log(`[用户: ${userId}] 已断开的挂起会话条目 ${suspendSessionId} (日志: ${logPathToDelete}) 已通过终止操作移除。`);
         return true;
@@ -327,6 +302,7 @@ export class SshSuspendService extends EventEmitter {
     
     const logPathToFinallyDelete = session.tempLogPath; // 获取正确的日志路径
     userSessions.delete(suspendSessionId);
+    await finishSuspendLogBatcher(logPathToFinallyDelete);
     await this.logStorageService.deleteLog(logPathToFinallyDelete);
 
     console.log(`[用户: ${userId}] 活跃的挂起会话 ${suspendSessionId} (日志: ${logPathToFinallyDelete}) 已成功终止并移除。`);
@@ -360,6 +336,7 @@ export class SshSuspendService extends EventEmitter {
       // 如果不在内存中，suspendSessionId 本身可能就是日志文件名 (如果之前设计是这样的话，但现在统一用 originalSessionId 作为日志名基础)
       // 假设 remove 请求中的 suspendSessionId 就是我们存储的那个挂起ID
       const logPathToRemove = session ? session.tempLogPath : suspendSessionId; // 如果 session 不在内存，尝试直接用 suspendSessionId 作为日志文件名部分
+      await finishSuspendLogBatcher(logPathToRemove);
       await this.logStorageService.deleteLog(logPathToRemove);
       console.log(`[用户: ${userId}] 已断开的挂起会话条目 ${suspendSessionId} 的日志 (标识: ${logPathToRemove}) 已删除 (内存中状态: ${session ? session.backendSshStatus : '不在内存'})。`);
       return true;
@@ -417,7 +394,7 @@ export class SshSuspendService extends EventEmitter {
         suspendSessionId,
         reason
       });
-      // 确保所有已缓冲的日志已尝试写入 (通常由 'data' 事件处理，这里是最终状态确认)
+      void finishSuspendLogBatcher(session.tempLogPath);
     }
   }
 
@@ -449,6 +426,7 @@ export class SshSuspendService extends EventEmitter {
     }
 
     try {
+      await flushSuspendLogBatcher(session.tempLogPath);
       const logContent = await this.logStorageService.readLog(session.tempLogPath);
       console.log(`[SshSuspendService][用户: ${userId}] getSessionLogContent: 已读取挂起会话 ${suspendSessionId} (日志: ${session.tempLogPath}) 的数据，长度: ${logContent.length}`);
       

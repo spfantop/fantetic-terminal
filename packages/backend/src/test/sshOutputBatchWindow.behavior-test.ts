@@ -23,8 +23,8 @@ assert.match(heartbeatSource, /missedHeartbeatCount/);
 
 assert.match(websocketSource, /threshold:\s*64\s*\*\s*1024/);
 assert.match(outputBufferSource, /sendSshOutputFrame\(state,\s*chunk,\s*\{\s*compress:\s*false\s*\}\)/);
-assert.match(sshHandlerSource, /createSuspendLogBatcher/);
-assert.match(sshHandlerSource, /flushSuspendLogBatcher/);
+assert.match(sshHandlerSource, /appendSuspendLogBatch/);
+assert.match(sshHandlerSource, /finishSuspendLogBatcher/);
 assert.match(terminalSource, /ensureSearchAddonLoaded/);
 assert.doesNotMatch(terminalSource, /terminal\.loadAddon\(searchAddon\)/);
 assert.match(terminalSource, /loadWebLinksAddonIfEnabled/);

@@ -1,62 +1,77 @@
+import { StringDecoder } from 'node:string_decoder';
 import { temporaryLogStorageService } from '../ssh-suspend/temporary-log-storage.service';
+import { createLogger } from '../logging/logger';
 
-const SUSPEND_LOG_FLUSH_DELAY_MS = 64;
-const SUSPEND_LOG_MAX_PENDING_BYTES = 256 * 1024;
+const logger = createLogger('SuspendLogBatcher');
+const batchers = new Map<string, SuspendLogBatcher>();
 
-export interface SuspendLogBatcher {
-    path: string;
-    pendingTextList: string[];
-    pendingBytes: number;
-    flushTimer?: NodeJS.Timeout;
+interface SuspendLogBatcher {
+    storage: Pick<typeof temporaryLogStorageService, 'writeToLog'>;
+    stdout: StringDecoder;
+    stderr: StringDecoder;
+    pending: string[];
+    bytes: number;
+    timer?: NodeJS.Timeout;
+    writes: Promise<void>;
+    failure?: { error: unknown };
 }
 
-const suspendLogBatchers = new Map<string, SuspendLogBatcher>();
-
-export function createSuspendLogBatcher(path: string): SuspendLogBatcher {
-    const existing = suspendLogBatchers.get(path);
+export function createSuspendLogBatcher(path: string, storage: SuspendLogBatcher['storage'] = temporaryLogStorageService): SuspendLogBatcher {
+    const existing = batchers.get(path);
     if (existing) return existing;
-
     const batcher: SuspendLogBatcher = {
-        path,
-        pendingTextList: [],
-        pendingBytes: 0,
+        storage, stdout: new StringDecoder('utf8'), stderr: new StringDecoder('utf8'),
+        pending: [], bytes: 0, writes: Promise.resolve(),
     };
-    suspendLogBatchers.set(path, batcher);
+    batchers.set(path, batcher);
     return batcher;
 }
 
-export function appendSuspendLogBatch(path: string, text: string): void {
-    if (!text) return;
-
+export function appendSuspendLogBatch(path: string, data: Buffer, stream: 'stdout' | 'stderr' = 'stdout'): void {
     const batcher = createSuspendLogBatcher(path);
-    batcher.pendingTextList.push(text);
-    batcher.pendingBytes += Buffer.byteLength(text);
-
-    if (batcher.pendingBytes >= SUSPEND_LOG_MAX_PENDING_BYTES) {
+    const text = batcher[stream].write(data);
+    if (!text) return;
+    batcher.pending.push(stream === 'stderr' ? '[STDERR] ' + text : text);
+    batcher.bytes += Buffer.byteLength(text);
+    if (batcher.bytes >= 256 * 1024) {
         void flushSuspendLogBatcher(path);
-        return;
+    } else if (!batcher.timer) {
+        batcher.timer = setTimeout(() => void flushSuspendLogBatcher(path), 64);
     }
-
-    if (batcher.flushTimer) return;
-    batcher.flushTimer = setTimeout(() => {
-        void flushSuspendLogBatcher(path);
-    }, SUSPEND_LOG_FLUSH_DELAY_MS);
 }
 
-export async function flushSuspendLogBatcher(path: string): Promise<void> {
-    const batcher = suspendLogBatchers.get(path);
+export async function flushSuspendLogBatcher(path: string, reportFailure = false): Promise<void> {
+    const batcher = batchers.get(path);
     if (!batcher) return;
-
-    if (batcher.flushTimer) {
-        clearTimeout(batcher.flushTimer);
-        batcher.flushTimer = undefined;
+    clearTimeout(batcher.timer);
+    batcher.timer = undefined;
+    if (batcher.pending.length) {
+        const text = batcher.pending.join('');
+        batcher.pending = [];
+        batcher.bytes = 0;
+        batcher.writes = batcher.writes.then(async () => {
+            try {
+                await batcher.storage.writeToLog(path, text);
+                batcher.failure = undefined;
+            } catch (error) {
+                // 连续故障只记录一次，保留后续批次的写入机会。
+                if (!batcher.failure) logger.error('写入挂起日志失败', { error });
+                batcher.failure = { error };
+            }
+        });
     }
+    await batcher.writes;
+    if (reportFailure && batcher.failure) throw batcher.failure.error;
+}
 
-    const text = batcher.pendingTextList.join('');
-    batcher.pendingTextList.length = 0;
-    batcher.pendingBytes = 0;
-    suspendLogBatchers.delete(path);
-
-    if (!text) return;
-    await temporaryLogStorageService.writeToLog(path, text);
+export async function finishSuspendLogBatcher(path: string): Promise<void> {
+    const batcher = batchers.get(path);
+    if (!batcher) return;
+    const stdout = batcher.stdout.end();
+    const stderr = batcher.stderr.end();
+    if (stdout) batcher.pending.push(stdout);
+    if (stderr) batcher.pending.push('[STDERR] ' + stderr);
+    const flushed = flushSuspendLogBatcher(path);
+    await flushed;
+    if (batchers.get(path) === batcher) batchers.delete(path);
 }

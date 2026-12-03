@@ -1,4 +1,5 @@
 import * as fs from 'fs/promises';
+import { createReadStream } from 'node:fs';
 import * as path from 'path';
 import { createLogger } from '../logging/logger';
 
@@ -37,29 +38,25 @@ export class TemporaryLogStorageService {
    */
   async writeToLog(suspendSessionId: string, data: string): Promise<void> {
     const filePath = this.getLogFilePath(suspendSessionId);
+    await fs.mkdir(this.logDirectory, { recursive: true });
+    let stat;
     try {
-      await this.ensureLogDirectoryExists(); // 确保目录存在
-      let stat;
-      try {
-        stat = await fs.stat(filePath);
-      } catch (e: any) {
-        if (e.code !== 'ENOENT') {
-          throw e;
-        }
-        // 文件不存在，是正常情况，后续会创建
+      stat = await fs.stat(filePath);
+    } catch (e: any) {
+      if (e.code !== 'ENOENT') {
+        throw e;
       }
-
-      if (stat && stat.size >= MAX_LOG_SIZE_BYTES) {
-        // 文件过大，执行轮替策略：清空文件
-        console.log(`日志文件 '${filePath}' 大小达到 ${MAX_LOG_SIZE_BYTES / (1024 * 1024)}MB，执行轮替（清空）。`);
-        await fs.writeFile(filePath, data, 'utf8'); // 清空并写入新数据
-      } else {
-        await fs.appendFile(filePath, data, 'utf8');
-      }
-    } catch (error) {
-      console.error(`写入日志文件 '${filePath}' 失败:`, error);
-      throw error; // 重新抛出错误，让调用者处理
+      // 文件不存在，是正常情况，后续会创建
     }
+
+    if (stat && stat.size >= MAX_LOG_SIZE_BYTES) {
+      // 文件过大，执行轮替策略：清空文件
+      console.log(`日志文件 '${filePath}' 大小达到 ${MAX_LOG_SIZE_BYTES / (1024 * 1024)}MB，执行轮替（清空）。`);
+      await fs.writeFile(filePath, data, 'utf8'); // 清空并写入新数据
+    } else {
+      await fs.appendFile(filePath, data, 'utf8');
+    }
+
   }
 
   /**
@@ -67,6 +64,17 @@ export class TemporaryLogStorageService {
    * @param suspendSessionId - 挂起会话的ID。
    * @returns 返回日志文件的内容。如果文件不存在，则返回空字符串。
    */
+  async *readLogChunks(suspendSessionId: string): AsyncGenerator<string> {
+    const stream = createReadStream(this.getLogFilePath(suspendSessionId), { encoding: 'utf8', highWaterMark: 64 * 1024 });
+    try {
+      for await (const text of stream) yield text;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    } finally {
+      stream.destroy();
+    }
+  }
+
   async readLog(suspendSessionId: string): Promise<string> {
     const filePath = this.getLogFilePath(suspendSessionId);
     try {

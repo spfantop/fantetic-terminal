@@ -9,7 +9,7 @@ import { requestClientConnectionCleanup } from '../utils';
 import WebSocket from 'ws';
 import { drainSshOutput, scheduleSshOutput } from '../ssh-output-buffer';
 import { writeSshInput } from '../ssh-input-writer';
-import { appendSuspendLogBatch, createSuspendLogBatcher, flushSuspendLogBatcher } from '../suspend-log-batcher';
+import { appendSuspendLogBatch, finishSuspendLogBatcher } from '../suspend-log-batcher';
 import { AccessControlApplication } from '../../access-control/access-control.application';
 import { accessControlRepository } from '../../access-control/access-control.repository';
 import { startSessionRecording, finishSessionRecording } from '../../session-recording/session-recording.service';
@@ -105,7 +105,7 @@ export async function handleSshConnect(
             clientClosed = true;
             await drainSshOutput(newState);
             if (newState.suspendLogPath) {
-                flushSuspendLogBatcher(newState.suspendLogPath).catch(err => {
+                finishSuspendLogBatcher(newState.suspendLogPath).catch(err => {
                     logger.error('刷新挂起 SSH 会话记录失败', { sessionId: newSessionId, error: err });
                 });
             }
@@ -116,7 +116,7 @@ export async function handleSshConnect(
             clientClosed = true;
             await drainSshOutput(newState);
             if (newState.suspendLogPath) {
-                flushSuspendLogBatcher(newState.suspendLogPath).catch(flushError => {
+                finishSuspendLogBatcher(newState.suspendLogPath).catch(flushError => {
                     logger.error('刷新挂起 SSH 会话记录失败', { sessionId: newSessionId, error: flushError });
                 });
             }
@@ -196,8 +196,7 @@ export async function handleSshConnect(
                     // 如果会话被标记为待挂起，则将输出写入日志
                     const currentState = clientStates.get(newSessionId); // 获取最新的状态
                     if (currentState?.isMarkedForSuspend && currentState.suspendLogPath) {
-                        createSuspendLogBatcher(currentState.suspendLogPath);
-                        appendSuspendLogBatch(currentState.suspendLogPath, data.toString('utf-8'));
+                        appendSuspendLogBatch(currentState.suspendLogPath, data);
                     }
                 });
                 stream.stderr.on('data', (data: Buffer) => {
@@ -207,14 +206,13 @@ export async function handleSshConnect(
                     // 同样，如果会话被标记为待挂起，则将 stderr 输出写入日志
                     const currentState = clientStates.get(newSessionId);
                     if (currentState?.isMarkedForSuspend && currentState.suspendLogPath) {
-                        createSuspendLogBatcher(currentState.suspendLogPath);
-                        appendSuspendLogBatch(currentState.suspendLogPath, `[STDERR] ${data.toString('utf-8')}`);
+                        appendSuspendLogBatch(currentState.suspendLogPath, data, 'stderr');
                     }
                 });
                 stream.on('close', async () => {
                     await drainSshOutput(newState);
                     if (newState.suspendLogPath) {
-                        flushSuspendLogBatcher(newState.suspendLogPath).catch(err => {
+                        finishSuspendLogBatcher(newState.suspendLogPath).catch(err => {
                             logger.error('刷新挂起 SSH 会话记录失败', { sessionId: newSessionId, error: err });
                         });
                     }

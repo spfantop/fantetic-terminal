@@ -28,6 +28,7 @@ import { SftpService } from '../sftp/sftp.service';
 import { requestClientConnectionCleanup } from './utils';
 import { drainSshOutput, scheduleSshOutput } from './ssh-output-buffer';
 import { clientStates } from './state';
+import { appendSuspendLogBatch, finishSuspendLogBatcher, flushSuspendLogBatcher } from './suspend-log-batcher';
 import { temporaryLogStorageService } from '../ssh-suspend/temporary-log-storage.service';
 import { buildSshInputDataPrefix, parseSshInputFastPath } from './ssh-input-fast-path';
 import { writeSshInput } from './ssh-input-writer';
@@ -303,7 +304,16 @@ export function initializeConnectionHandler(wss: WebSocketServer, sshSuspendServ
                                     break;
                                 }
                                 try {
-                                    const result = await sshSuspendService.resumeSession(ws.userId, suspendSessionId);
+                                    const result = await sshSuspendService.resumeSession(ws.userId, suspendSessionId, async (data, isLastChunk) => {
+                                        if (ws.readyState !== WebSocket.OPEN) throw new Error('WebSocket closed during SSH replay');
+                                        const message: SshOutputCachedChunk = {
+                                            type: 'SSH_OUTPUT_CACHED_CHUNK',
+                                            payload: { frontendSessionId: newFrontendSessionId, data, isLastChunk },
+                                        };
+                                        await new Promise<void>((resolve, reject) => {
+                                            ws.send(JSON.stringify(message), error => error ? reject(error) : resolve());
+                                        });
+                                    });
 
                                     if (result) {
                                         const newSessionState: ClientState = {
@@ -344,16 +354,9 @@ export function initializeConnectionHandler(wss: WebSocketServer, sshSuspendServ
                                             if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'ssh:error', payload: { sessionId: newFrontendSessionId, error: err.message } }));
                                             requestClientConnectionCleanup(newFrontendSessionId);
                                         });
-                                        if (process.env.DEBUG_SSH_SUSPEND === 'true') {
-                                            logger.debug('准备发送恢复会话缓存输出', { sessionId: newFrontendSessionId, byteLength: Buffer.byteLength(result.logData) });
-                                        }
-                                        const logChunkResponse: SshOutputCachedChunk = {
-                                            type: 'SSH_OUTPUT_CACHED_CHUNK',
-                                            payload: { frontendSessionId: newFrontendSessionId, data: result.logData, isLastChunk: true }
-                                        };
-                                        if (ws.readyState === WebSocket.OPEN) {
-                                            ws.send(JSON.stringify(logChunkResponse));
-                                        }
+                                        result.channel.stderr.on('data', (data: Buffer) => scheduleSshOutput(newSessionState, data));
+                                        result.channel.resume();
+                                        result.channel.stderr.resume();
 
                                         // +++ 发送 ssh:connected 消息 +++
                                         if (ws.readyState === WebSocket.OPEN) {
@@ -463,18 +466,11 @@ export function initializeConnectionHandler(wss: WebSocketServer, sshSuspendServ
                                     activeSessionState.isMarkedForSuspend = true;
                                     activeSessionState.suspendLogPath = logPathSuffix; // 存储日志标识符 (服务内部会拼接完整路径)
 
-                                    // 确保日志目录存在 (服务内部通常会做，但这里也可以调用一次)
-                                    await temporaryLogStorageService.ensureLogDirectoryExists();
-
-                                    // +++ 如果有 initialBuffer，先写入它 +++
                                     if (initialBuffer) {
-                                        // 确保 initialBuffer 后有一个换行符，以便后续日志在新行开始
-                                        const formattedInitialBuffer = initialBuffer.endsWith('\n') ? initialBuffer : `${initialBuffer}\n`;
-                                        await temporaryLogStorageService.writeToLog(logPathSuffix, formattedInitialBuffer);
-                                        logger.info('已写入挂起会话初始缓冲区', { sessionId: sessionToMarkId, byteLength: Buffer.byteLength(formattedInitialBuffer) });
+                                        const text = initialBuffer.endsWith('\n') ? initialBuffer : initialBuffer + '\n';
+                                        appendSuspendLogBatch(logPathSuffix, Buffer.from(text));
+                                        await flushSuspendLogBatcher(logPathSuffix, true);
                                     }
-                                    // --- 移除自动添加的日志标记行 ---
-                                    // await temporaryLogStorageService.writeToLog(logPathSuffix, `--- Log recording continued for session ${sessionToMarkId} at ${new Date().toISOString()} ---\n`);
 
                                     logger.info('SSH 会话已标记为待挂起', { userId: ws.userId, sessionId: sessionToMarkId });
                                     const response: SshMarkedForSuspendAck = {
@@ -487,6 +483,7 @@ export function initializeConnectionHandler(wss: WebSocketServer, sshSuspendServ
                                     if (activeSessionState) { // 如果状态存在，尝试回滚标记
                                         activeSessionState.isMarkedForSuspend = false;
                                         activeSessionState.suspendLogPath = undefined;
+                                        await finishSuspendLogBatcher(sessionToMarkId);
                                     }
                                     if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'SSH_MARKED_FOR_SUSPEND_ACK', payload: { sessionId: sessionToMarkId, success: false, error: error.message || '标记会话失败' } as SshMarkedForSuspendAck['payload'] }));
                                 }
@@ -524,6 +521,7 @@ export function initializeConnectionHandler(wss: WebSocketServer, sshSuspendServ
                                     activeSessionState.suspendLogPath = undefined; // 清除日志路径
 
                                     if (logPathToDelete) {
+                                        await finishSuspendLogBatcher(logPathToDelete);
                                         await temporaryLogStorageService.deleteLog(logPathToDelete);
                                         logger.info('已删除挂起会话临时记录', { sessionId: sessionToUnmarkId });
                                     }
@@ -537,10 +535,6 @@ export function initializeConnectionHandler(wss: WebSocketServer, sshSuspendServ
                                 } catch (error: any) {
                                     logger.error('取消 SSH 会话待挂起标记失败', { userId: ws.userId, sessionId: sessionToUnmarkId, error });
                                     // 尝试回滚状态（尽管可能意义不大，因为错误可能在删除日志时发生）
-                                    if (activeSessionState) {
-                                         activeSessionState.isMarkedForSuspend = true; // 保持标记状态
-                                         // activeSessionState.suspendLogPath = logPathToDelete; // 如果需要，可以恢复路径，但删除失败更可能是问题
-                                    }
                                     if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'SSH_UNMARKED_FOR_SUSPEND_ACK', payload: { ...ackPayloadBase, success: false, error: error.message || '取消标记会话失败' } as SshUnmarkedForSuspendAck['payload'] }));
                                 }
                                 break;

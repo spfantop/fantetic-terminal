@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { PassThrough } from 'node:stream';
+import { EventEmitter } from 'node:events';
 import { join } from 'node:path';
 
 import {
@@ -155,6 +157,7 @@ assert.deepEqual(
 const failingLogStorage = {
   ensureLogDirectoryExists: async () => { throw new Error('log storage unavailable'); },
   writeToLog: async () => undefined,
+  readLogChunks: async function* () {},
   readLog: async () => '',
   deleteLog: async () => undefined,
 };
@@ -198,6 +201,7 @@ const deferredLogStorage = {
     await preparationBarrier;
   },
   writeToLog: async () => undefined,
+  readLogChunks: async function* () {},
   readLog: async () => '',
   deleteLog: async () => undefined,
 };
@@ -245,6 +249,36 @@ assert.deepEqual(await deferredSuspendService.listSuspendedSessions(48), []);
 const storageTestDirectory = mkdtempSync(join(tmpdir(), 'fantetic-suspend-storage-'));
 try {
   const blockingFile = join(storageTestDirectory, 'blocking-file');
+  const storage = new TemporaryLogStorageService(storageTestDirectory);
+  const history = 'x'.repeat(65535) + '中文'.repeat(60000);
+  await storage.writeToLog('history', history);
+  const chunks: string[] = [];
+  for await (const chunk of storage.readLogChunks('history')) chunks.push(chunk);
+  assert.ok(chunks.length > 1);
+  assert.equal(chunks.join(''), history);
+  for await (const _ of storage.readLogChunks('missing')) assert.fail('unexpected history');
+  const channel = Object.assign(new PassThrough(), { stderr: new PassThrough() });
+  const service = new SshSuspendService(storage);
+  const id = await Reflect.apply(service.takeOverMarkedSession, service, [{
+    userId: 1, originalSessionId: 'original', channel, sshClient: new EventEmitter(),
+    connectionName: 'test', connectionId: '1', logIdentifier: 'history',
+  }]);
+  assert.ok(id);
+  await assert.rejects(service.resumeSession(1, id, async () => {
+    assert.equal(channel.isPaused(), true);
+    assert.equal(await service.resumeSession(1, id, async () => {}), null);
+    throw new Error('transport closed');
+  }), /transport closed/);
+  channel.write('after retry');
+  const replay: string[] = [];
+  const result = await service.resumeSession(1, id, async (chunk, last) => {
+    assert.equal(channel.isPaused(), true);
+    replay.push(chunk);
+    if (last) assert.equal(replay.join(''), history + 'after retry');
+  });
+  assert.ok(result);
+  assert.equal(replay.at(-1), '');
+  assert.deepEqual(await service.listSuspendedSessions(1), []);
   writeFileSync(blockingFile, 'not a directory', 'utf8');
   const failingFilesystemStorage = new TemporaryLogStorageService(join(blockingFile, 'logs'));
   await assert.rejects(
