@@ -37,6 +37,24 @@ export async function checkLiveSearchBuffer() {
     assert.equal((await scan(stable, async () => {})).count, 1);
     assert.equal(stable.changed(), false);
     stable.dispose();
+
+    await write('\x1bcERROR A\r\nERROR B');
+    const live = captureSearchBuffer(term);
+    const selected: number[] = [];
+    await searchTerminalBuffer({
+      ...live, term: 'ERROR', caseSensitive: true, chunkLines: 1,
+      anchor: { direction: 'next', row: 0, col: 0 },
+      onCandidate(position) {
+        const row = live.liveRow(position.row);
+        assert.ok(live.changed());
+        assert.ok(terminalRangeMatches(term, row, position.col, position.length, 'ERROR', true));
+        selected.push(row);
+        return true;
+      },
+      yieldToHost: async () => { await write('.'); },
+    });
+    assert.deepEqual(selected, [1], 'select the next live match while output continues');
+    live.dispose();
   } finally {
     term.dispose();
   }

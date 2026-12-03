@@ -76,6 +76,8 @@ type TerminalBufferSearchOptions = {
   cols?: number;
   yieldToHost?: () => Promise<void>;
   onProgress?: (count: number) => void;
+  candidateIndex?: number;
+  onCandidate?: (position: TerminalBufferSearchResult['positions'][number], index: number) => boolean;
 };
 
 const defaultYieldToHost = () => new Promise<void>(resolve => setTimeout(resolve, 0));
@@ -83,7 +85,7 @@ const defaultYieldToHost = () => new Promise<void>(resolve => setTimeout(resolve
 export async function searchTerminalBuffer({
   getLine, lineCount, term, caseSensitive, signal, cols = 0,
   chunkLines = TERMINAL_SEARCH_CHUNK_LINES, positionLimit = TERMINAL_SEARCH_POSITION_LIMIT,
-  positionOffset = 0, anchor, pageIndex, yieldToHost = defaultYieldToHost, onProgress,
+  positionOffset = 0, anchor, pageIndex, yieldToHost = defaultYieldToHost, onProgress, onCandidate, candidateIndex = positionOffset,
 }: TerminalBufferSearchOptions): Promise<TerminalBufferSearchResult> {
   const positions: TerminalBufferSearchResult['positions'] = [];
   if (!term) return { count: 0, positions, truncated: false };
@@ -96,6 +98,10 @@ export async function searchTerminalBuffer({
   const startsByPage = [{ row: 0, offset: 0 }];
   let count = checkpoint ? page * positionLimit : 0;
   let anchorIndex: number | undefined;
+  let candidateAccepted = false;
+  type Candidate = { position: TerminalBufferSearchResult['positions'][number]; index: number };
+  let beforeAnchor: Candidate | undefined;
+  let wrapCandidate: Candidate | undefined;
   let tail = '';
   let tailStarts: number[] = [];
   let tailEnds: number[] = [];
@@ -115,7 +121,8 @@ export async function searchTerminalBuffer({
     const resumeOffset = row === checkpoint?.row ? checkpoint.offset : 0;
     matcher.lastIndex = resumeOffset;
     const checkAnchor = anchor && Math.abs(row - anchor.row) <= term.length;
-    const needsCoordinates = (positions.length < positionLimit || checkAnchor) && (
+    const navigating = !!onCandidate && !candidateAccepted;
+    const needsCoordinates = (positions.length < positionLimit || checkAnchor || navigating) && (
       !!next?.isWrapped || matcher.test(combined)
     );
     const starts = tailStarts;
@@ -136,10 +143,25 @@ export async function searchTerminalBuffer({
     let consumed = resumeOffset;
     let match: RegExpExecArray | null;
     while ((match = matcher.exec(combined))) {
-      if (count >= positionOffset && positions.length < positionLimit) {
+      const retain = count >= positionOffset && positions.length < positionLimit;
+      if (retain || (onCandidate && !candidateAccepted)) {
         const start = starts[match.index];
-        positions.push({ row: Math.floor(start / stride), col: start % stride,
-          length: ends[matcher.lastIndex - 1] - start });
+        const position = { row: Math.floor(start / stride), col: start % stride,
+          length: ends[matcher.lastIndex - 1] - start };
+        if (retain) positions.push(position);
+        if (onCandidate && !candidateAccepted) {
+          const order = anchor ? start - (anchor.row * stride + anchor.col) : 0;
+          if (anchor?.direction === 'previous') {
+            wrapCandidate = { position, index: count };
+            if (order < 0) beforeAnchor = wrapCandidate;
+            else if (beforeAnchor) candidateAccepted = onCandidate(beforeAnchor.position, beforeAnchor.index);
+          } else if (anchor) {
+            wrapCandidate ??= { position, index: count };
+            if (order > 0) candidateAccepted = onCandidate(position, count);
+          } else if (count === candidateIndex) {
+            candidateAccepted = onCandidate(position, count);
+          }
+        }
       }
       if (anchor) {
         const order = checkAnchor ? starts[match.index] - (anchor.row * stride + anchor.col) : row - anchor.row;
@@ -166,6 +188,10 @@ export async function searchTerminalBuffer({
       onProgress?.(count);
       await yieldToHost();
     }
+  }
+  const fallback = beforeAnchor ?? wrapCandidate;
+  if (!signal?.aborted && onCandidate && !candidateAccepted && fallback) {
+    onCandidate(fallback.position, fallback.index);
   }
   const total = cached?.count ?? count;
   if (!signal?.aborted) onProgress?.(total);
