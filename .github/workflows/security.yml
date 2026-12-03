@@ -34,8 +34,10 @@ jobs:
       - name: Generate CycloneDX SBOMs
         run: |
           mkdir -p artifacts
-          npm sbom --sbom-format cyclonedx --omit=dev > artifacts/sbom-root.cdx.json
-          npm sbom --prefix electron-app --sbom-format cyclonedx --omit=dev > artifacts/sbom-electron.cdx.json
+          # npm 12 resolves workspace overrides in lockfiles. Include native build dependencies.
+          npm exec --yes --package=npm@12.2.3 -- npm sbom --package-lock-only --sbom-format cyclonedx > artifacts/sbom-root.cdx.json
+          npm exec --yes --package=npm@12.2.3 -- npm sbom --prefix electron-app --package-lock-only --sbom-format cyclonedx > artifacts/sbom-electron.cdx.json
+          node build-tools/test/sbom-native-dependencies.js artifacts/sbom-{root,electron}.cdx.json
       - name: Upload SBOMs
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

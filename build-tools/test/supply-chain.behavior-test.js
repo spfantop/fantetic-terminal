@@ -56,7 +56,8 @@ assert.match(desktopWorkflow, /name: Verify release checksums[\s\S]*sha256sum --
 assert.match(gatewayDockerfile, /FROM guacamole\/guacd:1\.6\.0@sha256:8974eaa9ba32f713daf311e7cc8cd7e4cdfba1edea39eed75524e78ef4b08f4f/);
 assert.match(singleImageDockerfile, /FROM guacamole\/guacd:1\.6\.0@sha256:8974eaa9ba32f713daf311e7cc8cd7e4cdfba1edea39eed75524e78ef4b08f4f AS guacd-runtime/);
 assert.match(securityWorkflow, /node build-tools\/security-scan\.js/);
-assert.match(securityWorkflow, /npm sbom --sbom-format cyclonedx --omit=dev/);
+assert.match(securityWorkflow, /npm sbom --package-lock-only --sbom-format cyclonedx/);
+assert.match(securityWorkflow, /node build-tools\/test\/sbom-native-dependencies\.js/);
 assert.match(securityWorkflow, /aquasecurity\/trivy-action@[a-f0-9]{40}\s+# v0\.36\.0/);
 assert.match(securityWorkflow, /version:\s*v0\.70\.0/);
 assert.match(securityWorkflow, /name:\s*all-in-one/);
